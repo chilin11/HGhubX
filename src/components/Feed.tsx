@@ -7,15 +7,18 @@ import { Avatar, Img, Sheet } from "./ui";
 import VideoSurface, { type VideoHandle } from "./VideoSurface";
 import PlayerControls from "./PlayerControls";
 import PlaybackLock from "./PlaybackLock";
+import SourcePicker from "./SourcePicker";
 import { ArticlePanel, CommentsPanel, EpisodesPanel } from "./Panels";
 import { RowCard } from "./cards";
-import { setBackHandler } from "../back";
+import { pushBack, pushBackGuard } from "../back";
+import { setHomePhase, useIdlePhase, type IdlePhase } from "../idlePhase";
 import { copyText } from "../clipboard";
 import { tracePlayback } from "../playbackDiagnostics";
 import {
   IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
-  ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVertSwap, IVol, IVolMute,
+  ILink, IList, ILockF, INext, IPauseF, IPlayF, ISearch, IStar, IStarF, IVertSwap, IVol, IVolMute,
 } from "../icons";
+import "../playback-redesign.css";
 
 type Props = {
   videoIds: number[];
@@ -30,15 +33,23 @@ type Props = {
   /** 从观看记录续播：起始集数与秒数 */
   startEp?: number;
   startTime?: number;
+  /** 首页翻页失败：到最后一条时显示「加载更多失败 · 点按重试」 */
+  moreError?: string;
+  onRetryMore?: () => void;
 };
+
+/** 长按倍速档位 */
+const HOLD_RATES = [1.5, 2, 2.5, 3];
+const fmtX = (r: number) => r.toFixed(1);
+const buzz = (ms: number) => { try { navigator.vibrate?.(ms); } catch { /* ignore */ } };
 
 const RATES = [1, 1.25, 1.5, 2];
 
 const stripHtml = (s: string) => s.replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
 
-export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime }: Props) {
+export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime, moreError, onRetryMore }: Props) {
   const store = useStore();
-  const { isLiked, isFav, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, muted, setMuted, volume, setVolume, toast, addHistory, user, setLoginOpen, swipeEp, setSwipeEp, preferHevc, setPreferHevc } = store;
+  const { isLiked, isFav, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, muted, setMuted, volume, setVolume, toast, addHistory, user, setLoginOpen, swipeEp, setSwipeEp, preferHevc, setPreferHevc, idleSecs, idleTransparency } = store;
   const isDesktop = !isMobile;
 
   const boxRef = useRef<HTMLDivElement>(null);
@@ -77,27 +88,14 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const setClean = store.setClean;
   const setFs = store.setFs;
 
-  /* 桌面：鼠标闲置 2.8s 自动隐藏播放器 UI（沉浸） */
-  const [idle, setIdle] = useState(false);
-  const idleTimer = useRef<number | undefined>(undefined);
-  const wake = useCallback(() => {
-    setIdle(false);
-    window.clearTimeout(idleTimer.current);
-    idleTimer.current = window.setTimeout(() => setIdle(true), 2800);
-  }, []);
-  useEffect(() => {
-    if (!isDesktop) return undefined;
-    wake();
-    return () => window.clearTimeout(idleTimer.current);
-  }, [isDesktop, wake]);
-  useEffect(() => {
-    if (paused) { setIdle(false); window.clearTimeout(idleTimer.current); }
-  }, [paused]);
   const [fullscreen, setFullscreen] = useState(false);
   const [heartBurst, setHeartBurst] = useState(0);
   /* —— 移动端手势 —— */
-  const [holdSpeed, setHoldSpeed] = useState(false);
-  const [speedLock, setSpeedLock] = useState(false);
+  /* 长按倍速：holdRate 为长按中的档位；lockedRate 为上滑锁定的档位（在当前 Feed 内跨集保持） */
+  const [holdRate, setHoldRate] = useState<number | null>(null);
+  const holdSpeed = holdRate !== null;
+  const [lockedRate, setLockedRate] = useState<number | null>(null);
+  const speedLock = lockedRate !== null;
   const [lockArmed, setLockArmed] = useState(false);
   const holdRef = useRef(false);
   const lockArmedRef = useRef(false);
@@ -107,12 +105,18 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const barRef = useRef<HTMLDivElement>(null);
   const barScrub = useRef(false);
   const [barPct, setBarPct] = useState<number | null>(null);
+  /* 手势状态：坐标都是「播放器坐标」（CSS 旋转横屏时已换算） */
   const gesture = useRef<{
-    x: number; y: number; startY: number; t: number; timer: number | null;
+    x: number; y: number; t: number; timer: number | null; el: HTMLElement;
     mode: "idle" | "hold" | "scrub" | "pan"; base: number; width: number; playing: boolean;
+    lastX: number; lastY: number;
+    /* 长按调速：档位、锚点、方向与转折点；上滑锁定：本次长按的最低点 */
+    tier: number; anchorX: number; peakX: number; dir: number; lowY: number; lowX: number;
   } | null>(null);
-  /* 单击 / 双击判定：单击净屏，双击暂停 */
-  const lastTapRef = useRef<{ timer: number | null }>({ timer: null });
+  /* 单击 / 双击判定：同区域、相距 ≤ 48px 才算双击 */
+  const lastTapRef = useRef<{ timer: number | null; zone: string; x: number; y: number; phase: IdlePhase }>({ timer: null, zone: "", x: 0, y: 0, phase: "visible" });
+  /* 双击 ±10 秒反馈：同侧在提示消失前再双击则累加 */
+  const [seekFx, setSeekFx] = useState<{ side: "left" | "right"; secs: number; at: number; key: number } | null>(null);
   /* 系统是否真的转成了横屏（iOS 原生旋转后为 true） */
   const [vpLandscape, setVpLandscape] = useState(
     () => typeof window !== "undefined" && window.innerWidth > window.innerHeight,
@@ -125,6 +129,23 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const [portraitFit, setPortraitFit] = useState<"contain" | "cover">("contain");
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchRef = useRef<{ d0: number; mx0: number; my0: number; s0: number; x0: number; y0: number } | null>(null);
+
+  /* 取播放地址失败（与媒体加载失败分开）：重试要重新请求地址，而不是只调 play() */
+  const [playErr, setPlayErr] = useState("");
+  const [retryNonce, setRetryNonce] = useState(0);
+  /* 媒体失败重试：换 key 让播放组件重新加载片源 */
+  const [mediaNonce, setMediaNonce] = useState(0);
+  /* 控件闲置：visible → faded → hidden。暂停、面板、拖动、定位、错误、非活动、锁定时保持可见 */
+  /* 顶部视频源下拉展开 / 确认中：控件保持可见 */
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const idleHold = !active || paused || !!panel || barPct !== null || !!scrub || !!err || !!playErr || controlsLocked || pickerOpen;
+  const { phase, wake, hideNow } = useIdlePhase(idleSecs, idleHold);
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
+  const idle = phase === "hidden";
+  /* 首页：把阶段发布给底部 TabBar（同一阶段、同一透明度） */
+  useEffect(() => { if (mode === "home") setHomePhase(active ? phase : "visible"); }, [mode, active, phase]);
+  useEffect(() => () => { if (mode === "home") setHomePhase("visible"); }, [mode]);
 
   const curId = videoIds[index];
   const detail = details[curId];
@@ -201,7 +222,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   };
 
   /* 倍速：长按 / 锁定 → 2.0x，否则用基准倍速 */
-  const effRate = holdSpeed || speedLock ? 2 : rate;
+  const effRate = holdRate ?? lockedRate ?? rate;
   /* 进度条显示百分比（拖动时用拖动值） */
   const barProgress = barPct ?? (duration ? time / duration : 0);
   /* 沉浸全屏 + 横屏视频 → 舞台旋转 90°，看起来就是横屏 */
@@ -226,6 +247,8 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
    */
   const idxRef = useRef(startIndex);
   const swipeTimer = useRef(0);
+  /* 进出全屏 / 旋转 / 窗口缩放后 500ms 内，滚动推算出的位置不算「切剧」（横屏不换视频） */
+  const transitionUntil = useRef(0);
 
   const resolveSwipe = useCallback((target: number) => {
     const prev = idxRef.current;
@@ -241,6 +264,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     if (!el) return;
     const h = el.clientHeight || 1;
     const i = Math.max(0, Math.min(videoIds.length - 1, Math.round(el.scrollTop / h)));
+    if (Date.now() < transitionUntil.current) return;
     if (onNearEnd && i >= videoIds.length - 3) onNearEnd();
     window.clearTimeout(swipeTimer.current);
     swipeTimer.current = window.setTimeout(() => resolveSwipe(i), 150);
@@ -253,31 +277,79 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     el.scrollTo({ top: next * el.clientHeight, behavior: "smooth" });
   }, [index, videoIds.length]);
 
-  /* 统一的上下切换：swipeEp 开启且为多集视频时优先切集，否则切剧。
-     桌面端键盘 ↑↓ 与右侧按钮都走这里，和移动端上下划手势保持一致。 */
-  const stepDir = useCallback((dir: number) => {
+  /* —— 统一上下切换规则 resolveStep：移动上下划、桌面 ↑↓、右侧箭头、滚轮、「下一个」都只走这里 ——
+     切集模式：选集未返回 → 留在当前（「选集加载中…」）；有多集 → 按 ep_num 升序找相邻集，到头再切剧；
+     只有 0–1 集或详情失败 → 按视频切换。移动端全屏内只切集，永不切到其他视频。 */
+  const [detailErr, setDetailErr] = useState<Record<number, boolean>>({});
+  const [detailNonce, setDetailNonce] = useState(0);
+  const retryDetail = () => { setDetailErr((m) => ({ ...m, [curId]: false })); setDetailNonce((n) => n + 1); };
+  const epStatus: "loading" | "error" | "ok" = detail ? "ok" : detailErr[curId] ? "error" : "loading";
+  const epNums = useMemo(
+    () => [...new Set(episodes.map((e) => Number(e.ep_num)).filter((n) => Number.isFinite(n) && n > 0))].sort((a, b) => a - b),
+    [episodes],
+  );
+  const adjEp = (dir: 1 | -1) => (dir === 1 ? epNums.find((n) => n > curEp) : [...epNums].reverse().find((n) => n < curEp));
+  type Step = { kind: "ep"; ep: number } | { kind: "video"; index: number } | { kind: "wait" } | { kind: "edge"; msg: string };
+  const resolveStep = (dir: 1 | -1): Step => {
+    const loaded = !!detail;
+    const failed = !loaded && !!detailErr[curId];
+    if (!isDesktop && fs) {
+      if (kind !== "video") return { kind: "edge", msg: "" };
+      if (!loaded && !failed) return { kind: "wait" };
+      if (epNums.length <= 1) return { kind: "edge", msg: "" };
+      const ep = adjEp(dir);
+      return ep !== undefined ? { kind: "ep", ep } : { kind: "edge", msg: dir === 1 ? "已是最后一集" : "已是第一集" };
+    }
     if (swipeEp && kind === "video") {
-      const ep = epMap[curId] || 1;
-      const total = episodes.length;
-      const want = dir === 1 ? (total === 0 || ep < total ? ep + 1 : 0) : (ep > 1 ? ep - 1 : 0);
-      if (want) {
-        setEpMap((m) => ({ ...m, [curId]: want }));
-        setPanel(null);
-        return;
+      if (!loaded && !failed) return { kind: "wait" };
+      if (loaded && epNums.length > 1) {
+        const ep = adjEp(dir);
+        if (ep !== undefined) return { kind: "ep", ep };
       }
     }
-    go(dir);
-  }, [swipeEp, kind, epMap, curId, episodes.length, go]);
-
-  const canStep = (dir: number) => {
-    if (swipeEp && kind === "video") {
-      const ep = epMap[curId] || 1;
-      const total = episodes.length;
-      if (dir === 1 ? (total === 0 || ep < total) : ep > 1) return true;
-    }
     const next = index + dir;
-    return next >= 0 && next < videoIds.length;
+    if (next < 0 || next >= videoIds.length) return { kind: "edge", msg: "" };
+    return { kind: "video", index: next };
   };
+  const detailFailToast = useRef(new Set<number>());
+  const stepDir = (dir: 1 | -1, fromGesture = false): boolean => {
+    const st = resolveStep(dir);
+    if (st.kind === "wait") { toast("选集加载中…", "info"); return false; }
+    if (st.kind === "edge") { if (st.msg) toast(st.msg, "info"); return false; }
+    if (st.kind === "ep") {
+      setEpMap((m) => ({ ...m, [curId]: st.ep }));
+      setPanel(null);
+      if (fromGesture) {
+        toast(`第 ${st.ep} 集${epNums.length ? ` / ${epNums.length}` : ""}`, "info");
+        buzz(12);
+      }
+      return true;
+    }
+    if (swipeEp && kind === "video" && detailErr[curId] && !details[curId] && !detailFailToast.current.has(curId)) {
+      detailFailToast.current.add(curId);
+      toast("选集获取失败，已按视频切换", "info");
+    }
+    go(dir);
+    return true;
+  };
+
+  const canStep = (dir: 1 | -1) => {
+    const st = resolveStep(dir);
+    return st.kind === "ep" || st.kind === "video";
+  };
+
+  /* —— 切集状态展示（只读）：与 resolveStep 同一规则，只用于告诉用户「这一划会去哪」 —— */
+  const epTotal = epNums.length;
+  const multiEp = kind === "video" && epTotal > 1;
+  const epSwipeOn = swipeEp && kind === "video";
+  const stepTarget = (dir: 1 | -1): { label: string; ep: boolean } | null => {
+    const st = resolveStep(dir);
+    if (st.kind === "ep") return { label: `第 ${st.ep} 集`, ep: true };
+    if (st.kind === "video") return { label: dir === 1 ? "下一部" : "上一部", ep: false };
+    if (st.kind === "wait") return { label: "选集加载中…", ep: false };
+    return null;
+  };
+  const toggleSwipe = () => { setSwipeEp(!swipeEp); toast(swipeEp ? "上下划切集已关闭" : "上下划切集已开启"); };
 
   /* 初始定位 */
   useEffect(() => {
@@ -296,11 +368,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     const need = [videoIds[index], videoIds[index + 1], videoIds[index - 1]].filter(Boolean);
     need.forEach((id) => {
       if (details[id]) return;
-      api.video(id).then((d) => { if (alive) setDetails((m) => ({ ...m, [id]: d })); }).catch(() => {});
+      api.video(id)
+        .then((d) => { if (alive) { setDetails((m) => ({ ...m, [id]: d })); setDetailErr((m) => (m[id] ? { ...m, [id]: false } : m)); } })
+        .catch(() => { if (alive) setDetailErr((m) => ({ ...m, [id]: true })); });
     });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [index, videoIds]);
+  }, [index, videoIds, detailNonce]);
 
   /* 吃瓜帖子：直接拿帖子详情（含 video_url） */
   useEffect(() => {
@@ -356,10 +430,10 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         if (hevcStream) setHevcUrls((m) => ({ ...m, [playKey]: hevcStream }));
         addHistory(curId, curEp);
       })
-      .catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
+      .catch((e) => { if (alive) { setPlayErr((e as Error).message || "取播放地址失败"); setWaiting(false); } });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [curId, curEp]);
+  }, [curId, curEp, retryNonce]);
 
   /* 剧集预热：相邻集提前取好播放地址，切集秒开 */
   useEffect(() => {
@@ -386,7 +460,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
   /* 切换条目/集数时重置播放状态 */
   useEffect(() => {
-    setTime(0); setDuration(0); setBuffered(0); setErr(""); setWaiting(true); setPaused(false); setDescOpen(false);
+    setTime(0); setDuration(0); setBuffered(0); setErr(""); setPlayErr(""); setWaiting(true); setPaused(false); setDescOpen(false);
     setVsize({ w: 0, h: 0 });
     setPortraitFit("contain");
   }, [playKey]);
@@ -410,6 +484,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     const fn = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
+      wake();
       if (panel) { if (e.key === "Escape") setPanel(null); return; }
       switch (e.key) {
         case "ArrowDown": e.preventDefault(); stepDir(1); break;
@@ -434,9 +509,8 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
   /* 安卓返回键：面板打开时先关面板 */
   useEffect(() => {
-    if (!panel) { setBackHandler(null); return undefined; }
-    setBackHandler(() => { setPanel(null); return true; });
-    return () => setBackHandler(null);
+    if (!panel) return undefined;
+    return pushBack(() => { setPanel(null); return true; });
   }, [panel]);
 
   useEffect(() => {
@@ -452,7 +526,17 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     else el.requestFullscreen().catch(() => {});
   };
 
-  /* —— 长按 2x（上滑锁定） / 横拖定位 / 单击暂停 —— */
+  /* —— 播放画面手势 ——
+     坐标统一换算为「播放器坐标」：CSS 旋转横屏时 x 沿屏幕纵向、y 沿屏幕横向，
+     这样左右区域、调速方向、上滑锁定方向都与画面方向一致。
+     优先级：双指缩放 > 横拖定位 > 上下划 > 长按倍速 > 轻点（单击 / 双击）。 */
+  const localPoint = (el: HTMLElement, clientX: number, clientY: number) => {
+    const r = el.getBoundingClientRect();
+    if (rotated) return { x: clientY - r.top, y: r.right - clientX, w: r.height || 1, h: r.width || 1 };
+    return { x: clientX - r.left, y: clientY - r.top, w: r.width || 1, h: r.height || 1 };
+  };
+  const zoneOf = (x: number, w: number) => (x / w < 0.3 ? "left" : x / w > 0.7 ? "right" : "center");
+
   const onDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (isDesktop || controlsLocked || !active) return;
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -469,30 +553,38 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       };
       if (gesture.current?.timer) window.clearTimeout(gesture.current.timer);
       gesture.current = null;
-      if (holdRef.current) { holdRef.current = false; setHoldSpeed(false); }
+      if (holdRef.current) { holdRef.current = false; setHoldRate(null); }
       lockArmedRef.current = false;
       setLockArmed(false);
+      if (lastTapRef.current.timer) { window.clearTimeout(lastTapRef.current.timer); lastTapRef.current.timer = null; }
       setZoom((z) => ({ ...z, g: true }));
       return;
     }
     if (gesture.current || e.button !== 0) return;
     const el = e.currentTarget;
-    const width = el.clientWidth || 1;
+    const p = localPoint(el, e.clientX, e.clientY);
     try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    const playing = videoRef.current?.el()?.paused === false;
+    const baseRate = rate;
     const g = {
-      x: e.clientX, y: e.clientY, startY: e.clientY, t: Date.now(), base: time, width,
+      x: p.x, y: p.y, t: Date.now(), el, base: time, width: p.w, playing,
       mode: "idle" as "idle" | "hold" | "scrub" | "pan",
-      playing: videoRef.current?.el()?.paused === false,
-      timer: window.setTimeout(() => {
+      lastX: p.x, lastY: p.y, tier: 1, anchorX: p.x, peakX: p.x, dir: 0, lowY: p.y, lowX: p.x,
+      /* 只有正在播放且倍速未锁定时，按住 380ms 才进入长按倍速 */
+      timer: playing && lockedRate === null ? window.setTimeout(() => {
         const cur = gesture.current;
         if (!cur || cur.mode !== "idle") return;
         cur.mode = "hold";
+        cur.tier = baseRate >= 2 ? 2 : 1;
+        cur.anchorX = cur.peakX = cur.lowX = cur.lastX;
+        cur.lowY = cur.lastY;
+        cur.dir = 0;
         holdRef.current = true;
-        setHoldSpeed(true);
+        setHoldRate(HOLD_RATES[cur.tier]);
         setLockArmed(false);
         lockArmedRef.current = false;
-        try { navigator.vibrate?.(25); } catch { /* ignore */ }
-      }, 380) as unknown as number,
+        buzz(25);
+      }, 380) as unknown as number : null,
     };
     gesture.current = g;
   };
@@ -501,36 +593,67 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     if (pointersRef.current.has(e.pointerId)) {
       pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     }
-    const p = pinchRef.current;
-    if (p && pointersRef.current.size >= 2) {
+    const pz = pinchRef.current;
+    if (pz && pointersRef.current.size >= 2) {
       const pts = [...pointersRef.current.values()];
       const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1;
       const mx = (pts[0].x + pts[1].x) / 2;
       const my = (pts[0].y + pts[1].y) / 2;
-      const s = Math.min(4, Math.max(1, p.s0 * (d / p.d0)));
-      setZoom({ s, x: p.x0 + (mx - p.mx0), y: p.y0 + (my - p.my0), g: true });
+      const sc = Math.min(4, Math.max(1, pz.s0 * (d / pz.d0)));
+      setZoom({ s: sc, x: pz.x0 + (mx - pz.mx0), y: pz.y0 + (my - pz.my0), g: true });
       return;
     }
     const g = gesture.current;
     if (!g || isDesktop) return;
-    const dx = e.clientX - g.x;
-    const dy = e.clientY - g.y;
+    const p = localPoint(g.el, e.clientX, e.clientY);
+    const dx = p.x - g.x;
+    const dy = p.y - g.y;
 
-    /* 长按中：上滑 64px 进入「松开即锁定」 */
     if (g.mode === "hold") {
-      const armed = g.startY - e.clientY > 64;
+      /* 上滑锁定：从本次长按最低点上移 ≥ 64px 且上移 ≥ 1.2 × 横移 → 待锁定；回落到 < 40px 撤销 */
+      if (!lockArmedRef.current && p.y > g.lowY) { g.lowY = p.y; g.lowX = p.x; }
+      const up = g.lowY - p.y;
+      const side = Math.abs(p.x - g.lowX);
+      let armed = lockArmedRef.current;
+      if (!armed && up >= 64 && up >= 1.2 * side) armed = true;
+      else if (armed && up < 40) armed = false;
       if (armed !== lockArmedRef.current) {
         lockArmedRef.current = armed;
         setLockArmed(armed);
+        if (armed) buzz(12);
+        else { g.anchorX = g.peakX = p.x; g.dir = 0; g.lowY = p.y; g.lowX = p.x; }
+      }
+      if (armed) return; // 待锁定期间冻结档位
+      /* 左右调速：每 28px 一档；反向超过 6px 从转折点重新计算 */
+      if (g.dir !== 0 && (p.x - g.peakX) * g.dir < -6) {
+        g.anchorX = g.peakX;
+        g.dir = -g.dir;
+        g.peakX = p.x;
+      } else if (g.dir === 0 || (p.x - g.peakX) * g.dir > 0) {
+        g.peakX = p.x;
+      }
+      const steps = Math.trunc((p.x - g.anchorX) / 28);
+      if (steps !== 0) {
+        g.dir = Math.sign(steps);
+        g.anchorX += steps * 28;
+        const next = Math.max(0, Math.min(HOLD_RATES.length - 1, g.tier + steps));
+        if (next !== g.tier) {
+          g.tier = next;
+          setHoldRate(HOLD_RATES[next]);
+          buzz(12);
+        }
       }
       return;
     }
 
     if (g.mode === "idle") {
+      g.lastX = p.x;
+      g.lastY = p.y;
       if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy)) {
         if (g.timer) window.clearTimeout(g.timer);
         g.mode = "scrub";
         videoRef.current?.pause();
+        wake();
       } else if (Math.abs(dy) > 14) {
         if (g.timer) window.clearTimeout(g.timer);
         g.mode = "pan";
@@ -547,6 +670,44 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     }
   };
 
+  /* 单击：控件被自动淡化/隐藏时只恢复控件；否则非全屏切换净屏，全屏切换手动隐藏 */
+  const singleTap = (atDown: IdlePhase) => {
+    if (!isDesktop && fs) {
+      if (atDown === "visible") hideNow(); else wake();
+      return;
+    }
+    if (atDown !== "visible" && !clean) { wake(); return; }
+    setClean((v) => !v);
+    wake();
+  };
+  /* 双击：中间播放/暂停；左右 ±10 秒（裁剪到 [0, 时长 - 0.4]，不直接触发结束） */
+  const doubleTap = (zone: string) => {
+    wake();
+    buzz(12);
+    if (zone === "center") { videoRef.current?.toggle(); return; }
+    const v = videoRef.current?.el();
+    // 时长未知（0 / NaN / 直播流 Infinity）时不操作、不提示
+    const dur = Number.isFinite(duration) && duration > 0 ? duration : (v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0);
+    if (!dur) return;
+    const cur = v ? v.currentTime : time;
+    const side = zone === "left" ? "left" : "right";
+    const target = Math.max(0, Math.min(dur - 0.4, cur + (side === "left" ? -10 : 10)));
+    // 已在边界（离开头/末尾不到 0.5 秒）：只提示，不 seek
+    if (Math.abs(target - cur) < 0.5) { toast(side === "left" ? "已到开头" : "已到末尾", "info"); return; }
+    videoRef.current?.seek(target, "double_tap");
+    setTime(target);
+    setSeekFx((prev) => {
+      const now = Date.now();
+      const key = (prev?.key ?? 0) + 1;
+      return prev && prev.side === side && now - prev.at < 760 ? { side, secs: prev.secs + 10, at: now, key } : { side, secs: 10, at: now, key };
+    });
+  };
+  useEffect(() => {
+    if (!seekFx) return undefined;
+    const t = window.setTimeout(() => setSeekFx(null), 760);
+    return () => window.clearTimeout(t);
+  }, [seekFx]);
+
   const onUp = (cancelled = false, e?: React.PointerEvent<HTMLDivElement>) => {
     if (e) pointersRef.current.delete(e.pointerId);
     if (pointersRef.current.size < 2 && pinchRef.current) {
@@ -559,21 +720,22 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     /* 长按状态必须无条件复位：切集 / 组件重建会把手势对象清掉，
        但 holdRef 若留在 true，下面的 touchmove 会一直 preventDefault，
        整个列表就再也滑不动（表现为「播放后不能上滑」）。 */
-    if (holdRef.current) { holdRef.current = false; setHoldSpeed(false); }
+    if (holdRef.current) { holdRef.current = false; setHoldRate(null); }
     const wasLockArmed = lockArmedRef.current;
     if (lockArmedRef.current) { lockArmedRef.current = false; setLockArmed(false); }
+    /* 取消（旋转、切后台、系统手势）清除待定单击；但 pointerup 之后必然跟一次
+       lostpointercapture（此时手势已结束、g 为空），那不算取消，不能吞掉单击。 */
+    if (cancelled && (g || !e) && lastTapRef.current.timer) { window.clearTimeout(lastTapRef.current.timer); lastTapRef.current.timer = null; }
     if (!g) return;
     if (g.timer) window.clearTimeout(g.timer);
 
     if (g.mode === "hold") {
-      holdRef.current = false;
-      setHoldSpeed(false);
+      // 待锁定时抬手 → 锁定当前档位；普通长按 / 取消 → 恢复基准倍速
       if (!cancelled && wasLockArmed) {
-        setSpeedLock(true);
-        toast("已锁定 2.0x 倍速 · 点顶部标签解除", "info");
+        const r = HOLD_RATES[g.tier];
+        setLockedRate(r);
+        toast(`已锁定 ${fmtX(r)}× · 点顶部标签解除`, "info");
       }
-      lockArmedRef.current = false;
-      setLockArmed(false);
       return;
     }
     if (g.mode === "scrub") {
@@ -584,38 +746,42 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       if (g.playing && active) videoRef.current?.play();
       return;
     }
-    /* 上下划手势（swipeEp 开启时 overlay 是 touch-action:none，
-       原生滚动不参与，这里抬手一次性判定；关着时走原生滚动切剧） */
-    if (!cancelled && e && g.mode === "pan") {
-      const dy = e.clientY - g.startY;
-      const dx2 = e.clientX - g.x;
-      if (Math.abs(dy) > 56 && Math.abs(dy) > Math.abs(dx2)) {
-        const dir = dy < 0 ? 1 : -1;
-        const ep = epMap[curId] || 1;
-        const total = episodes.length;
-        const want = dir === 1 ? (total === 0 || ep < total ? ep + 1 : 0) : (ep > 1 ? ep - 1 : 0);
-        if (swipeEp && kind === "video" && want) {
-          setEpMap((m) => ({ ...m, [curId]: want }));
-          toast(`第 ${want}集${total ? ` / ${total}` : ""}`, "info");
-          try { navigator.vibrate?.(12); } catch { /* ignore */ }
-          return;
-        }
-        if (swipeEp) { go(dir); return; }
+    /* 上下划：切集开启或移动端全屏时，手势层是 touch-action:none，抬手一次性判定；
+       关着时走原生滚动切剧。全屏内只切集（resolveStep 保证）。 */
+    if (g.mode === "pan") {
+      if (cancelled || !e) return;
+      const p = localPoint(g.el, e.clientX, e.clientY);
+      const dy = p.y - g.y;
+      const dx2 = p.x - g.x;
+      if (Math.abs(dy) > 56 && Math.abs(dy) > Math.abs(dx2) && (swipeEp || (!isDesktop && fs))) {
+        stepDir(dy < 0 ? 1 : -1, true);
       }
+      return;
     }
-    if (!cancelled && g.mode === "idle" && Date.now() - g.t < 260) {
-      // 双击 = 暂停/播放；单击 = 净屏/还原（延迟 230ms 等第二击）
-      if (lastTapRef.current.timer) {
-        window.clearTimeout(lastTapRef.current.timer);
-        lastTapRef.current.timer = null;
-        videoRef.current?.toggle();
-      } else {
-        lastTapRef.current.timer = window.setTimeout(() => {
-          lastTapRef.current.timer = null;
-          setClean((v) => !v);
-          if (!isDesktop && fs) setIdle((v) => !v);
-        }, 230) as unknown as number;
+    if (!cancelled && e && g.mode === "idle" && Date.now() - g.t < 250) {
+      const p = localPoint(g.el, e.clientX, e.clientY);
+      const zone = zoneOf(p.x, p.w);
+      const pend = lastTapRef.current;
+      if (pend.timer && pend.zone === zone && Math.hypot(p.x - pend.x, p.y - pend.y) <= 48) {
+        window.clearTimeout(pend.timer);
+        lastTapRef.current = { ...pend, timer: null };
+        doubleTap(zone);
+        return;
       }
+      if (pend.timer) {
+        // 跨区域或相距太远：第一击立即按单击执行，这一击作为新的第一击
+        window.clearTimeout(pend.timer);
+        pend.timer = null;
+        singleTap(pend.phase);
+      }
+      const atDown = phaseRef.current;
+      lastTapRef.current = {
+        zone, x: p.x, y: p.y, phase: atDown,
+        timer: window.setTimeout(() => {
+          lastTapRef.current.timer = null;
+          singleTap(atDown);
+        }, 230) as unknown as number,
+      };
     }
   };
 
@@ -657,17 +823,70 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         } catch { /* ignore */ }
       }
     }
-  }, [isDesktop, keepAlive, setClean, setFs]);
+  }, [isDesktop, keepAlive, setClean, setFs, wake]);
 
   const exitFs = useCallback(() => {
     setClean(false);
     setFs(false);
+    wake();
     keepAlive();
     if (!isDesktop) {
       try { void invoke("set_orientation", { landscape: false }); } catch { /* ignore */ }
       try { screen.orientation?.unlock?.(); } catch { /* ignore */ }
     }
-  }, [isDesktop, keepAlive, setClean, setFs]);
+  }, [isDesktop, keepAlive, setClean, setFs, wake]);
+
+  /* 安卓系统返回：控件锁定时只提示不退出；沉浸全屏时先退出全屏（当前视频不变） */
+  useEffect(() => {
+    if (!active || isDesktop || (!controlsLocked && !fs)) return undefined;
+    return pushBackGuard(() => {
+      if (controlsLocked) { toast("播放控制已锁定，点锁图标解锁", "info"); return true; }
+      if (fs) { exitFs(); return true; }
+      return false;
+    });
+  }, [active, isDesktop, controlsLocked, fs, exitFs, toast]);
+
+  /* 旋转 / 切后台：统一取消进行中的手势（结束长按且不锁定、放弃定位、清除待定单击） */
+  useEffect(() => {
+    const cancel = () => onUp(true);
+    window.addEventListener("orientationchange", cancel);
+    return () => window.removeEventListener("orientationchange", cancel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => () => {
+    if (lastTapRef.current.timer) window.clearTimeout(lastTapRef.current.timer);
+  }, []);
+
+  /* 过渡保护：进出全屏、旋转、窗口缩放后 500ms 内不按滚动位置切剧 */
+  useEffect(() => { transitionUntil.current = Date.now() + 500; }, [fs, vpLandscape]);
+  useEffect(() => {
+    const mark = () => { transitionUntil.current = Date.now() + 500; };
+    window.addEventListener("resize", mark);
+    return () => window.removeEventListener("resize", mark);
+  }, []);
+
+  /* 桌面滚轮（仅切集开启时接管）：累计 |deltaY| ≥ 40 计一步，每步冷却 450ms，触控板惯性不连跳 */
+  const wheelRef = useRef({ acc: 0, until: 0 });
+  const stepRef = useRef(stepDir);
+  stepRef.current = stepDir;
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el || !isDesktop || !swipeEp || !active) return undefined;
+    const fn = (e: WheelEvent) => {
+      e.preventDefault();
+      const w = wheelRef.current;
+      const now = Date.now();
+      if (now < w.until) { w.acc = 0; return; }
+      w.acc += e.deltaY;
+      if (Math.abs(w.acc) < 40) return;
+      const dir = w.acc > 0 ? 1 : -1;
+      w.acc = 0;
+      w.until = now + 450;
+      stepRef.current(dir);
+    };
+    el.addEventListener("wheel", fn, { passive: false });
+    return () => el.removeEventListener("wheel", fn);
+  }, [isDesktop, swipeEp, active]);
 
   /* 若用户在视频首帧宽高解析出来前已点进全屏，解析出横屏后自动补发横屏方向请求 */
   useEffect(() => {
@@ -837,9 +1056,15 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
   return (
     <div
-      className={`hg-player-ui ${rotated ? "fs-landscape" : (!isDesktop && fs ? "fs-immersive" : "absolute inset-0")} overflow-hidden bg-black player-root ${controlsLocked ? "is-locked" : ""} ${isDesktop ? "player-surface" : ""} ${theater ? "is-theater" : ""} ${isDesktop && idle ? "is-idle" : ""}`}
-      onPointerMove={() => { if (isDesktop || fs) wake(); }}
-      onPointerDown={() => { if (!isDesktop && fs) wake(); }}>
+      className={`hg-player-ui pb-redesign ${rotated ? "fs-landscape" : (!isDesktop && fs ? "fs-immersive" : "absolute inset-0")} overflow-hidden bg-black player-root ${controlsLocked ? "is-locked" : ""} ${isDesktop ? "player-surface" : ""} ${theater ? "is-theater" : ""} ${isDesktop && idle ? "is-idle" : ""} ${isDesktop && phase === "faded" ? "is-faded" : ""}`}
+      style={{ "--pb-fade-opacity": String(Math.max(0.1, 1 - idleTransparency / 100)) } as React.CSSProperties}
+      onPointerMove={(e) => { if (isDesktop && e.pointerType === "mouse") wake(); }}
+      onWheel={() => { if (isDesktop) wake(); }}
+      onFocus={() => wake()}
+      onPointerDownCapture={(e) => {
+        /* 控件上按下算活动；画面上的第一击交给轻点判定（只负责恢复） */
+        if (isDesktop || !(e.target as HTMLElement).closest?.("[data-gesture-layer]")) wake();
+      }}>
       <div className="absolute inset-0" inert={controlsLocked}>
       {/* 氛围背景 */}
       <div className="absolute inset-0 scale-110 blur-3xl opacity-25 pointer-events-none">
@@ -853,11 +1078,12 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
           const isActive = i === index;
           return (
             <section key={vid} className={`${fs && !isActive ? "hidden" : "relative w-full h-full"} snap-start snap-always overflow-hidden`}>
-              {isActive && playUrl ? (
-                <div className="absolute inset-0" style={{ touchAction: swipeEp ? "none" : "pan-y" }}
+              {isActive ? (
+                <div className="absolute inset-0" data-gesture-layer="" style={{ touchAction: swipeEp || (!isDesktop && fs) ? "none" : "pan-y" }}
                   onPointerDown={onDown} onPointerMove={onMove} onPointerUp={(e) => onUp(false, e)} onPointerCancel={(e) => onUp(true, e)} onLostPointerCapture={(e) => onUp(true, e)}>
+                {playUrl ? (
                 <div style={{ position: "absolute", inset: 0, transform: `translate3d(${zoom.x}px, ${zoom.y}px, 0) scale(${zoom.s})`, transformOrigin: "center center", transition: zoom.g ? "none" : "transform .18s ease-out" }}>
-                <VideoSurface ref={videoRef} src={playUrl} poster={posterUrl} autoPlay active={active} muted={muted}
+                <VideoSurface key={`${playUrl}#${mediaNonce}`} ref={videoRef} src={playUrl} poster={posterUrl} autoPlay active={active} muted={muted}
                   diagnosticContext={{ active, view: mode, kind, video_id: curId, episode: curEp }}
                   volume={volume} rate={effRate}
                   fit={isDesktop ? "contain" : landscapeVideo ? (fs || vpLandscape ? "contain" : portraitFit) : (vpLandscape ? "contain" : "cover")}
@@ -868,7 +1094,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                   onPlaying={() => { setPaused(false); setWaiting(false); }}
                   onPause={() => setPaused(true)}
                   onWaiting={() => setWaiting(true)}
-                  onEnded={() => { const next = episodes.find((e) => e.ep_num === curEp + 1); if (next) pickEp(next.ep_num); }}
+                  onEnded={() => { const next = adjEp(1); if (next !== undefined) pickEp(next); }}
                   onError={(m) => {
                     setErr(m);
                     if (preferHevc && hevcUrl) {
@@ -877,6 +1103,12 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     }
                   }} />
                 </div>
+                ) : (
+                  <div className="absolute inset-0 pointer-events-none">
+                    <Img src={detail?.cover || cards[vid]?.cover || posts[vid]?.cover || ""} eager />
+                    <div className="absolute inset-0" style={{ background: "rgba(0,0,0,.25)" }} />
+                  </div>
+                )}
                 </div>
               ) : (
                 <div className="absolute inset-0">
@@ -909,8 +1141,8 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     <small>{index + 1} / {videoIds.length}</small>
                   </div>
                 ) : (
-                  <div className="absolute inset-x-0 z-20 flex items-center gap-2 px-2.5" style={{ top: "calc(var(--sat, 0px) + 8px)", paddingRight: 148 }}>
-                    <button onClick={onBack} aria-label="返回" className="hg-chip w-9 h-9 rounded-full flex items-center justify-center pressable elev-1"><IBack size={20} /></button>
+                  <div className="pb-idle-chrome absolute inset-x-0 z-20 flex items-center gap-2 px-2.5" data-idle={phase} style={{ top: "calc(var(--sat, 0px) + 6px)", paddingRight: 160 }}>
+                    <button onClick={onBack} aria-label="返回" className="pb-round shrink-0 elev-1"><IBack size={20} /></button>
                     <span className="text-[14.5px] font-semibold hg-ink hg-ov-shadow truncate">{title}</span>
                     <span className="ml-auto px-2 py-0.5 rounded-full hg-chip text-[11px] font-semibold" style={{ color: "rgba(255,255,255,.9)" }}>{index + 1} / {videoIds.length}</span>
                   </div>
@@ -939,9 +1171,9 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     pointerEvents: isActive && capsuleOn ? "auto" : "none",
                     transition: "opacity .38s cubic-bezier(.4,0,.2,1), transform .38s cubic-bezier(.4,0,.2,1)",
                   }}>
-                  <div className={landscapeVideo
-                    ? "inline-flex items-center gap-0.5 h-8 px-1 rounded-full backdrop-blur-xl elev-2 whitespace-nowrap"
-                    : "flex flex-col items-stretch gap-1 p-1 rounded-[18px] backdrop-blur-xl elev-2"}
+                  <div data-idle={phase} className={landscapeVideo
+                    ? "pb-idle-chrome inline-flex items-center gap-0.5 h-8 px-1 rounded-full backdrop-blur-xl elev-2 whitespace-nowrap"
+                    : "pb-idle-chrome flex flex-col items-stretch gap-1 p-1 rounded-[18px] backdrop-blur-xl elev-2"}
                     style={{ background: "rgba(12,15,22,.58)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.09)" }}>
                     {landscapeVideo && (
                       <>
@@ -971,55 +1203,18 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                   </div>
                 </div>
               )}
-              {/* 右侧操作栏（移动端）：收藏 / 评论 / 全屏 / 分享
-                  颜色写死不跟主题走：浅色主题下这些字必须仍是白色 */}
-              {!fs && !clean && !isDesktop && (
-                <div className="absolute right-3 z-20 flex flex-col items-center gap-[16px]"
-                  style={{ bottom: `calc(var(--sab, 0px) + ${bottomInset + 92}px)` }}>
-                  {episodes.length > 1 && (
-                    <button type="button" onClick={() => { setSwipeEp(!swipeEp); toast(swipeEp ? "上下划切集已关闭" : "上下划切集已开启"); }}
-                      className="flex flex-col items-center gap-1 pressable" aria-pressed={swipeEp} aria-label="上下划切集开关">
-                      <IVertSwap size={26} className={swipeEp ? "hg-gold hg-ov-shadow" : "hg-ink hg-ov-shadow"} />
-                      <span className="text-[10.5px] hg-ov-shadow" style={{ color: swipeEp ? "#f3c969" : undefined }}>切集</span>
-                    </button>
-                  )}
-                  {hevcUrl && (
-                    <button type="button" onClick={() => { setPreferHevc(!preferHevc); toast(preferHevc ? "已切回标准画质" : "已切换高清 HEVC", "ok"); }}
-                      className="flex flex-col items-center gap-1 pressable" aria-pressed={preferHevc} aria-label="画质切换">
-                      <span className={`flex items-center justify-center h-[22px] min-w-[30px] px-1 rounded-md text-[10.5px] font-bold hg-ov-shadow ${preferHevc ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>{preferHevc ? "HD" : "标清"}</span>
-                      <span className="text-[10.5px] hg-ov-shadow" style={{ color: preferHevc ? "#fff" : undefined }}>{preferHevc ? "高清" : "标清"}</span>
-                    </button>
-                  )}
-                  <button onClick={onFav} className="flex flex-col items-center gap-1 pressable" aria-pressed={isFav(curId)} aria-label="收藏">
-                    {isFav(curId) ? <IStarF size={27} className="hg-gold" /> : <IStar size={27} className="hg-ink hg-ov-shadow" />}
-                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">收藏</span>
-                  </button>
-                  <button onClick={() => setPanel("comments")} className="flex flex-col items-center gap-1 pressable" aria-label="评论">
-                    <ICommentF size={26} className="hg-ink hg-ov-shadow" />
-                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">评论</span>
-                  </button>
-                  <button onClick={() => enterFs(isLandscapeCurrent())} className="flex flex-col items-center gap-1 pressable" aria-label="全屏">
-                    <IExpand size={26} className="hg-ink hg-ov-shadow" />
-                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">全屏</span>
-                  </button>
-                  <button onClick={shareLink} className="flex flex-col items-center gap-1 pressable" aria-label="分享">
-                    <ILink size={25} className="hg-ink hg-ov-shadow" />
-                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">分享</span>
-                  </button>
-                </div>
-              )}
-
               {/* 右侧操作栏（桌面） */}
               {!fs && !clean && isDesktop && (
               <div className="absolute z-20 flex flex-col items-center desktop-social">
                 <div className="desktop-browse-inline">
-                  <button onClick={() => stepDir(-1)} disabled={!canStep(-1)} aria-label="上一个" title="上一个 ↑">
+                  <button onClick={() => stepDir(-1)} disabled={!canStep(-1)} aria-label="上一个" title={`${stepTarget(-1)?.label || "已是最前"} ↑`}>
                     <IChevronUp size={19} strokeWidth={1.8} />
                   </button>
-                  <button onClick={() => stepDir(1)} disabled={!canStep(1)} aria-label="下一个" title="下一个 ↓">
+                  <button onClick={() => stepDir(1)} disabled={!canStep(1)} aria-label="下一个" title={`${stepTarget(1)?.label || "已是最后"} ↓`}>
                     <IChevronDown size={19} strokeWidth={1.8} />
                   </button>
                   <small>{String(index + 1).padStart(2, "0")} / {String(videoIds.length).padStart(2, "0")}</small>
+                  {multiEp && <small className={`pb-browse-mode ${epSwipeOn ? "is-ep" : ""}`}>{epSwipeOn ? `↑↓ 切集` : `↑↓ 切剧`}</small>}
                 </div>
 
                 {kind === "video" && (
@@ -1090,43 +1285,96 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
               </div>
               )}
 
-              {/* 移动端：标题 + 详情标签 + 进度线
-                  不加任何压暗层——黑边彻底去掉，全靠文字阴影保读；
-                  进度条轨道几乎不可见，只用白点标播放位置。 */}
-              {!fs && !clean && !isDesktop && (
-                <div className="absolute inset-x-0 z-20" style={{ bottom: `calc(var(--sab, 0px) + ${bottomInset}px)` }}>
-                  <div className="relative px-4 pb-2 flex items-center gap-2">
-                    <p className="flex-1 min-w-0 text-[14px] font-semibold leading-snug hg-ink-2 hg-ov-shadow-strong clamp-2">{meta.title}</p>
-                  </div>
-                  <div className="relative pt-1.5 pb-2.5">
-                    <button onClick={() => setPanel("detail")}
-                      className="px-4 flex items-center gap-0.5 text-[10.5px] font-medium hg-ink-3 hg-ov-shadow-strong pressable">
-                      详情 · 第 {curEp} 集<IChevR size={11} />
+              {/* 移动端底部：右侧操作栏 + 标题 / 集数 / 切集状态 / 进度。
+                  整块 pointer-events:none，只有按钮和进度条接收事件：
+                  在标题、留白处上下划仍落到下方手势层，不劫持切集。
+                  颜色写死不跟主题走：浅色主题下这些字必须仍是白色。 */}
+              {!fs && !clean && !isDesktop && (() => {
+                const up = isActive ? stepTarget(1) : null;
+                const down = isActive ? stepTarget(-1) : null;
+                const prog = isActive ? barProgress : 0;
+                const dragging = isActive && barPct !== null;
+                return (
+                <div className="pb-stack pb-idle-chrome absolute inset-x-0 z-20 flex flex-col pointer-events-none" data-idle={isActive ? phase : "visible"}
+                  style={{ bottom: `calc(var(--sab, 0px) + ${bottomInset}px)` }}>
+                  <div className="pb-rail self-end mr-1.5 mb-2">
+                    {hevcUrl && (
+                      <button type="button" onClick={() => { setPreferHevc(!preferHevc); toast(preferHevc ? "已切回标准画质" : "已切换高清 HEVC", "ok"); }}
+                        className="pb-rail-btn" aria-pressed={preferHevc} aria-label="画质切换">
+                        <span className={`flex items-center justify-center h-[24px] min-w-[34px] px-1.5 rounded-md text-[11px] font-bold ${preferHevc ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>{preferHevc ? "HD" : "标清"}</span>
+                        <span>{preferHevc ? "高清" : "标清"}</span>
+                      </button>
+                    )}
+                    <button type="button" onClick={onFav} className="pb-rail-btn" aria-pressed={isFav(curId)} aria-label="收藏">
+                      {isFav(curId) ? <IStarF size={28} className="hg-gold" /> : <IStar size={28} />}
+                      <span>{meta.collect ? fmt(meta.collect) : "收藏"}</span>
                     </button>
-                    <div ref={barRef} className="mx-4 mt-2 relative" style={{ height: 14, touchAction: "none" }}
-                      onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={onBarUp} onPointerCancel={onBarUp}>
-                      {/* 轨道：几乎看不见，只暗示可拖动 */}
-                      <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 h-[2px] rounded-full" style={{ background: "rgba(255,255,255,.1)" }}>
-                        <div className="h-full rounded-full"
-                          style={{ width: `${barProgress * 100}%`, background: "rgba(255,255,255,.26)", transition: barPct !== null ? "none" : "width .25s linear" }} />
-                      </div>
-                      {/* 进度点：整个进度条唯一的实心元素 */}
-                      <span className="absolute top-1/2 w-[7px] h-[7px] rounded-full bg-white pointer-events-none"
-                        style={{
-                          left: `${barProgress * 100}%`,
-                          transform: "translate(-50%, -50%)",
-                          boxShadow: "0 0 8px rgba(0,0,0,.55)",
-                          transition: barPct !== null ? "none" : "left .25s linear",
-                        }} />
-                      {barPct !== null && (
-                        <div className="absolute left-1/2 -translate-x-1/2 -top-8 px-2.5 py-1 rounded-md hg-chip-strong backdrop-blur-md text-[12px] font-bold tabular-nums whitespace-nowrap">
-                          {fmtTime(barPct * (duration || 0))}
-                        </div>
+                    <button type="button" onClick={() => setPanel("comments")} className="pb-rail-btn" aria-label="评论">
+                      <ICommentF size={27} />
+                      <span>{meta.comment ? fmt(meta.comment) : "评论"}</span>
+                    </button>
+                    <button type="button" onClick={() => enterFs(isLandscapeCurrent())} className="pb-rail-btn" aria-label="全屏">
+                      <IExpand size={26} />
+                      <span>全屏</span>
+                    </button>
+                    <button type="button" onClick={shareLink} className="pb-rail-btn" aria-label="分享">
+                      <ILink size={26} />
+                      <span>分享</span>
+                    </button>
+                  </div>
+
+                  <div className="pb-info">
+                    <p className="pb-info-title clamp-2">{meta.title}</p>
+                    <div className="pb-ep-row">
+                      <button type="button" className="pb-chip" onClick={() => setPanel(multiEp ? "episodes" : "detail")}
+                        aria-label={multiEp ? `选集，当前第 ${curEp} 集，共 ${epTotal} 集` : "详情"}>
+                        {multiEp ? (
+                          <>
+                            <IList size={15} />
+                            <span key={isActive ? playKey : vid} className="pb-chip-num pb-ep-pop">第 {curEp} 集</span>
+                            <span className="pb-chip-sub pb-chip-num">/ {epTotal}</span>
+                          </>
+                        ) : <span>详情</span>}
+                        <IChevR size={12} />
+                      </button>
+                      {episodes.length > 1 && (
+                        <button type="button" onClick={toggleSwipe} className="pb-chip pb-swipe"
+                          aria-pressed={swipeEp} aria-label="上下划切集开关">
+                          <IVertSwap size={15} />
+                          <span>上下划切集</span>
+                          <span className="pb-swipe-dot" aria-hidden="true" />
+                          <span className="pb-chip-sub">{swipeEp ? "开" : "关"}</span>
+                        </button>
                       )}
+                    </div>
+                    {isActive && epSwipeOn && multiEp && (
+                      <div className="pb-swipe-hint">
+                        <span className={up ? "" : "is-edge"}><IChevronUp size={13} />上划 {up ? <b>{up.label}</b> : "已是最后"}</span>
+                        <span className={down ? "" : "is-edge"}><IChevronDown size={13} />下划 {down ? <b>{down.label}</b> : "已是最前"}</span>
+                      </div>
+                    )}
+                    {isActive && moreError && index >= videoIds.length - 1 && (
+                      <button type="button" onClick={() => onRetryMore?.()} className="pb-more-retry hg-chip self-center pointer-events-auto">
+                        加载更多失败 · 点按重试
+                      </button>
+                    )}
+                    <div className="pb-progress">
+                      <span className="pb-time">{fmtTime(isActive ? (dragging ? (barPct ?? 0) * (duration || 0) : time) : 0)}</span>
+                      <div ref={isActive ? barRef : undefined} className={`pb-bar ${dragging ? "is-dragging" : ""}`}
+                        onPointerDown={isActive ? onBarDown : undefined} onPointerMove={isActive ? onBarMove : undefined}
+                        onPointerUp={isActive ? onBarUp : undefined} onPointerCancel={isActive ? onBarUp : undefined}>
+                        <div className="pb-bar-track">
+                          <div className="pb-bar-fill" style={{ width: `${prog * 100}%`, transition: dragging ? "none" : "width .25s linear" }} />
+                        </div>
+                        <span className="pb-bar-thumb" style={{ left: `${prog * 100}%`, transition: dragging ? "none" : "left .25s linear" }} />
+                        {dragging && <div className="pb-bar-tip">{fmtTime((barPct ?? 0) * (duration || 0))}</div>}
+                      </div>
+                      <span className="pb-time is-end">{isActive && duration ? fmtTime(duration) : "--:--"}</span>
                     </div>
                   </div>
                 </div>
-              )}
+                );
+              })()}
 
 
               {/* 横拖定位浮层 */}
@@ -1141,23 +1389,47 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
               )}
 
               {/* 暂停 / 缓冲 */}
-              {isActive && paused && !err && (
+              {isActive && paused && !err && !playErr && (
                 <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
-                  <span className="w-[66px] h-[66px] rounded-full flex items-center justify-center backdrop-blur-md"
-                    style={{ background: "rgba(0,0,0,.55)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.12)" }}>
-                    <IPlayF size={28} className="hg-ink ml-0.5" />
-                  </span>
+                  <div className="pb-paused">
+                    <button type="button" className="pb-paused-disc pointer-events-auto" aria-label="播放"
+                      onClick={() => { wake(); videoRef.current?.play(); }}>
+                      <IPlayF size={30} className="hg-ink ml-1" />
+                    </button>
+                    {!isDesktop && <span>已暂停 · 双击中间继续</span>}
+                  </div>
                 </div>
               )}
-              {isActive && waiting && !err && !paused && (
+              {/* 双击 ±10 秒反馈：只显示，不接收事件 */}
+              {isActive && seekFx && (
+                <div key={seekFx.key} className={`pb-seek-fx is-${seekFx.side}`} aria-live="polite">
+                  <span className="hg-chip">{seekFx.side === "left" ? `« 后退 ${seekFx.secs} 秒` : `前进 ${seekFx.secs} 秒 »`}</span>
+                </div>
+              )}
+              {isActive && waiting && !err && !playErr && !paused && (
                 <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none"><div className="w-9 h-9 spinner" /></div>
               )}
-              {isActive && err && (
-                <div className="absolute inset-0 z-20 flex items-center justify-center">
-                  <div className="rounded-xl p-5 flex flex-col items-center gap-3 text-[13px] hg-ink-2" style={{ background: "rgba(0,0,0,.7)" }}>
-                    <span>视频暂时无法加载</span>
-                    <span className="text-[10.5px] hg-ink-4 max-w-[240px] text-center break-all">{err}</span>
-                    <button className="hg-link text-[12.5px]" onClick={() => { setErr(""); setWaiting(true); videoRef.current?.play(); }}>重试</button>
+              {isActive && (playErr || err) && (
+                <div className="absolute inset-0 z-20 flex items-center justify-center pointer-events-none">
+                  <div className="pb-error-card pointer-events-auto rounded-xl p-5 flex flex-col items-center gap-3 text-[13px] hg-ink-2" style={{ background: "rgba(0,0,0,.7)" }}>
+                    <span className="font-semibold">{playErr ? "这一集暂时无法获取" : "视频加载失败"}</span>
+                    <span className="text-[10.5px] hg-ink-4 max-w-[240px] text-center break-all">{playErr || err}</span>
+                    <div className="flex items-center gap-2">
+                      <button type="button" className="pb-chip" onClick={() => {
+                        wake();
+                        setWaiting(true);
+                        if (playErr) { setPlayErr(""); setRetryNonce((n) => n + 1); }
+                        else { setErr(""); setMediaNonce((n) => n + 1); }
+                      }}>重试</button>
+                      {playErr ? (canStep(1) && (
+                        <button type="button" className="pb-chip" onClick={() => stepDir(1)}>下一个</button>
+                      )) : (preferHevc && hevcUrl && (
+                        <button type="button" className="pb-chip" onClick={() => { setPreferHevc(false); setErr(""); }}>切标准画质</button>
+                      ))}
+                    </div>
+                    {playErr && (
+                      <button type="button" className="hg-link text-[12px]" onClick={() => store.push({ kind: "sources" })}>切换视频源</button>
+                    )}
                   </div>
                 </div>
               )}
@@ -1174,10 +1446,12 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
           visible={active && !idle}
           seekEnabled={active && !controlsLocked}
           seekKey={playKey}
-          nextDisabled={!episodes.some((e) => e.ep_num === curEp + 1) && index >= videoIds.length - 1}
-          nextTitle={episodes.some((e) => e.ep_num === curEp + 1) ? "下一集 E" : "下一部 ↓"}
+          nextDisabled={adjEp(1) === undefined && index >= videoIds.length - 1}
+          nextTitle={adjEp(1) !== undefined ? "下一集 E" : "下一部 ↓"}
           swipeEp={swipeEp}
-          onToggleSwipe={() => { setSwipeEp(!swipeEp); toast(swipeEp ? "上下划切集已关闭" : "上下划切集已开启"); }}
+          onToggleSwipe={toggleSwipe}
+          episodeLabel={multiEp ? `第 ${curEp} / ${epTotal} 集` : undefined}
+          onEpisodes={() => setPanel("episodes")}
           onToggle={() => videoRef.current?.toggle()}
           onSeek={(t, source) => { videoRef.current?.seek(t, source); setTime(t); }}
           onSeekInteraction={(phase, input, target, pointerTarget) => videoRef.current?.trace(`seek.input.${phase}`, { input, target, pointer_target: pointerTarget })}
@@ -1189,50 +1463,64 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
           onTheater={() => setTheater((v) => !v)}
           onFullscreen={toggleFull}
           onNext={() => {
-            const nx = episodes.find((e) => e.ep_num === curEp + 1);
-            if (nx) pickEp(nx.ep_num);
+            const nx = adjEp(1);
+            if (nx !== undefined) pickEp(nx);
             else go(1);
           }}
         />
       )}
 
       {/* 移动端：倍速状态 / 锁定提示 */}
-      {!isDesktop && (holdSpeed || speedLock || rate !== 1) && (!fs || !idle) && (
+      {!isDesktop && (holdSpeed || speedLock || rate !== 1) && (holdSpeed || !idle) && (
         <button
+          data-idle={holdSpeed ? "visible" : phase}
           onClick={() => {
-            if (speedLock) { setSpeedLock(false); toast("已解除倍速锁定", "info"); }
-            else if (rate !== 1 && !holdSpeed) setRate(1);
+            if (holdSpeed) return;
+            if (speedLock) { setLockedRate(null); toast("已解除倍速锁定", "info"); }
+            else if (rate !== 1) setRate(1);
           }}
-          className={`absolute left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-3.5 h-8 rounded-full backdrop-blur-md text-[12px] font-bold elev-2 pressable ${speedLock ? "bg-primary text-on-primary" : "hg-chip hg-gold"}`}
+          aria-label={speedLock ? `倍速 ${fmtX(effRate)}× 已锁定，点按解锁` : `倍速 ${fmtX(effRate)}×`}
+          className={`pb-idle-chrome absolute left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-3.5 h-8 rounded-full backdrop-blur-md text-[12px] font-bold elev-2 pressable whitespace-nowrap ${speedLock ? "bg-primary text-on-primary" : "hg-chip hg-gold"}`}
           style={{ top: "calc(var(--sat, 0px) + 54px)" }}>
-          <IBoltF size={13} />
-          {effRate}x {speedLock ? "已锁定 · 点按解除" : holdSpeed ? "倍速中 · 松开恢复" : "倍速"}
+          {holdSpeed ? (
+            <>
+              <span aria-hidden="true" style={{ opacity: holdRate === HOLD_RATES[0] ? 0.3 : 1 }}>‹</span>
+              <span className="tabular-nums">{fmtX(effRate)}×</span>
+              <span aria-hidden="true" style={{ opacity: holdRate === HOLD_RATES[HOLD_RATES.length - 1] ? 0.3 : 1 }}>›</span>
+              <span className="font-semibold opacity-80">左右调速</span>
+            </>
+          ) : speedLock ? (
+            <><ILockF size={12} />{fmtX(effRate)}× 已锁定 · 点按解锁</>
+          ) : (
+            <><IBoltF size={13} />{effRate}x 倍速</>
+          )}
         </button>
       )}
       {!isDesktop && holdSpeed && (
         <div
-          className={`absolute left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-4 h-10 rounded-xl backdrop-blur-md elev-2 ${lockArmed ? "bg-primary text-on-primary" : "hg-chip-strong hg-ink-2"}`}
+          className={`absolute left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-4 h-10 rounded-xl backdrop-blur-md elev-2 whitespace-nowrap ${lockArmed ? "bg-primary text-on-primary" : "hg-chip-strong hg-ink-2"}`}
           style={{ top: "38%" }}>
           <ILockF size={16} />
-          <span className="text-[12.5px] font-bold">{lockArmed ? "松开锁定 2.0x" : "上滑到此锁定倍速"}</span>
+          <span className="text-[12.5px] font-bold">{lockArmed ? `松手锁定 ${fmtX(effRate)}×` : `上滑到此锁定 ${fmtX(effRate)}×`}</span>
         </div>
       )}
 
       {/* 移动端全屏模式下的进度条（普通模式的进度条在底部灰块里） */}
       {!isDesktop && fs && !idle && (
         <div
-          className="absolute inset-x-0 z-30 px-4"
+          className="pb-fs-progress pb-idle-chrome absolute inset-x-0 z-30 px-5 pointer-events-none" data-idle={phase}
           style={{
-            bottom: rotated ? 52 : "calc(var(--sab, 0px) + 52px)",
-            paddingLeft: rotated ? "calc(var(--sat, 0px) + 16px)" : undefined,
-            paddingRight: rotated ? "calc(var(--sab, 0px) + 16px)" : undefined,
-            height: 22,
+            bottom: rotated ? 68 : "calc(var(--sab, 0px) + 68px)",
+            paddingLeft: rotated ? "calc(var(--sat, 0px) + 20px)" : undefined,
+            paddingRight: rotated ? "calc(var(--sab, 0px) + 20px)" : undefined,
           }}>
-          <div ref={barRef} className="relative h-full" style={{ touchAction: "none" }}
+          <div ref={barRef} className={`pb-bar ${barPct !== null ? "is-dragging" : ""}`}
             onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={onBarUp} onPointerCancel={onBarUp}>
-            <div className="absolute inset-x-0 bottom-[8px] h-[2.5px] rounded-full" style={{ background: "rgba(255,255,255,.3)" }}>
-              <div className="h-full rounded-full bg-white" style={{ width: `${barProgress * 100}%` }} />
+            <div className="pb-bar-track">
+              <div className="pb-bar-fill" style={{ width: `${barProgress * 100}%`, transition: barPct !== null ? "none" : "width .25s linear" }} />
             </div>
+            <span className="pb-bar-thumb" style={{ left: `${barProgress * 100}%`, transition: barPct !== null ? "none" : "left .25s linear" }} />
+            {barPct !== null && <div className="pb-bar-tip">{fmtTime(barPct * (duration || 0))}</div>}
           </div>
         </div>
       )}
@@ -1240,43 +1528,64 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       {/* 移动端：沉浸全屏（安卓 WebView 不支持 Fullscreen API，改用应用内沉浸层） */}
       {!isDesktop && fs && !idle && (
         <>
-          <button onClick={exitFs} aria-label="退出全屏"
-            className="hg-chip-strong absolute z-40 w-9 h-9 rounded-full backdrop-blur-md flex items-center justify-center pressable elev-1"
+          <button onClick={exitFs} aria-label="退出全屏" data-idle={phase}
+            className="pb-round pb-idle-chrome absolute z-40 elev-1"
             style={{
               top: rotated ? 12 : "calc(var(--sat, 0px) + 6px)",
               right: rotated ? "calc(var(--sab, 0px) + 12px)" : 12,
             }}>
             <ICompress size={18} />
           </button>
-          <div className="absolute inset-x-0 z-40 flex items-center gap-3 px-4"
+          {/* 全屏左上：剧名 + 当前集（纯展示，不接收事件） */}
+          <div className="pb-idle-chrome absolute z-40 flex items-center gap-2 pointer-events-none" data-idle={phase}
+            style={{
+              top: rotated ? 14 : "calc(var(--sat, 0px) + 10px)",
+              left: rotated ? "calc(var(--sat, 0px) + 16px)" : 14,
+              maxWidth: "calc(100% - 180px)",
+            }}>
+            <span className="truncate text-[13px] font-semibold hg-ink-2 hg-ov-shadow-strong">{meta.title}</span>
+            {multiEp && (
+              <span key={playKey} className="pb-ep-pop shrink-0 px-2 py-1 rounded-full text-[11.5px] font-bold tabular-nums"
+                style={{ background: "rgba(14,17,24,.55)", color: epSwipeOn ? "#f3c969" : "#fff" }}>
+                第 {curEp}/{epTotal} 集
+              </span>
+            )}
+          </div>
+          <div className="pb-idle-chrome absolute inset-x-0 z-40 px-3 pointer-events-none" data-idle={phase}
             style={{
               bottom: rotated ? 10 : "calc(var(--sab, 0px) + 10px)",
-              paddingLeft: rotated ? "calc(var(--sat, 0px) + 16px)" : undefined,
-              paddingRight: rotated ? "calc(var(--sab, 0px) + 16px)" : undefined,
+              paddingLeft: rotated ? "calc(var(--sat, 0px) + 12px)" : undefined,
+              paddingRight: rotated ? "calc(var(--sab, 0px) + 12px)" : undefined,
             }}>
-            <button onClick={() => videoRef.current?.toggle()}
-              className="hg-chip shrink-0 w-9 h-9 rounded-full flex items-center justify-center pressable">
-              {paused ? <IPlayF size={18} /> : <IPauseF size={17} />}
-            </button>
-            <span className="shrink-0 text-[11.5px] font-semibold hg-ink-2 tabular-nums">{fmtTime(time)}</span>
-            <button
-              onClick={() => {
-                if (speedLock) { setSpeedLock(false); return; }
-                const seq = [1, 1.25, 1.5, 2];
-                const i = seq.indexOf(rate);
-                setRate(seq[(i + 1) % seq.length]);
-              }}
-              className={`ml-auto shrink-0 flex items-center gap-1 px-2.5 h-8 rounded-full text-[12px] font-bold pressable ${effRate !== 1 ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>
-              <IBoltF size={12} />{effRate}x
-            </button>
-            {curEp < episodes.length && (
-              <button onClick={() => pickEp(curEp + 1)}
-                className="shrink-0 flex items-center gap-1 px-2.5 h-8 rounded-full text-[12px] font-semibold hg-chip hg-ink-2 pressable"
-                aria-label={`下一集 第${curEp + 1}集`}>
-                <IVertSwap size={12} />下集
+            <div className="pb-fs-bar pointer-events-auto">
+              <button onClick={() => videoRef.current?.toggle()} className="pb-fs-play" aria-label={paused ? "播放" : "暂停"}>
+                {paused ? <IPlayF size={20} className="ml-0.5" /> : <IPauseF size={19} />}
               </button>
-            )}
-            <span className="shrink-0 text-[11.5px] hg-ink-4 tabular-nums">{fmtTime(duration)}</span>
+              <span className="pb-fs-time">{fmtTime(time)}<i>/</i>{fmtTime(duration)}</span>
+              <span className="flex-1" />
+              {episodes.length > 1 && (
+                <button type="button" onClick={toggleSwipe} className="pb-chip pb-swipe" aria-pressed={swipeEp} aria-label="上下划切集开关">
+                  <IVertSwap size={14} /><span>切集</span><span className="pb-swipe-dot" aria-hidden="true" />
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  if (speedLock) { setLockedRate(null); toast("已解除倍速锁定", "info"); return; }
+                  const seq = [1, 1.25, 1.5, 2];
+                  const i = seq.indexOf(rate);
+                  setRate(seq[(i + 1) % seq.length]);
+                }}
+                aria-label={`倍速 ${effRate}x`}
+                className={`pb-chip ${effRate !== 1 ? "is-hot" : ""}`}>
+                <IBoltF size={12} />{effRate}x
+              </button>
+              {adjEp(1) !== undefined && (
+                <button onClick={() => { const nx = adjEp(1); if (nx !== undefined) pickEp(nx); }} className="pb-chip"
+                  aria-label={`下一集 第${adjEp(1)}集`}>
+                  <INext size={14} />下集
+                </button>
+              )}
+            </div>
           </div>
         </>
       )}
@@ -1286,7 +1595,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         <div className={`desktop-dock-panel ${panel ? "is-open" : ""}`}>
           <div className="desktop-dock-inner">
             {panel === "episodes" ? (
-              <EpisodesPanel videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} />
+              <EpisodesPanel videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} status={epStatus} onRetry={retryDetail} />
             ) : panel === "comments" ? (
               <CommentsPanel videoId={curId} ep={curEp} total={meta.comment} kind={kind} onClose={() => setPanel(null)} />
             ) : null}
@@ -1327,7 +1636,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
               <div className="flex-1 min-h-0">
                 {panel === "episodes" ? (
-                  <EpisodesPanel bare videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} />
+                  <EpisodesPanel bare videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} status={epStatus} onRetry={retryDetail} />
                 ) : (
                   <div className="h-full scroll-y px-4 pb-5">
                     {/* 封面 / 标题 / 评分 / 数据 */}
@@ -1394,20 +1703,28 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         </>
       )}
       </div>
+      {/* 首页顶部：视频源下拉（全屏、净屏、锁定时隐藏；随闲置淡化；只占按钮本身，不挡上下划） */}
+      {mode === "home" && kind === "video" && !controlsLocked && active && !fs && !clean && !(isDesktop && fullscreen) && (
+        <div data-idle={pickerOpen ? "visible" : phase}
+          className="pb-idle-chrome absolute z-40 left-3 pointer-events-none"
+          style={{ top: isDesktop ? 12 : "calc(var(--sat, 0px) + 6px)" }}>
+          <SourcePicker onOpenChange={setPickerOpen} />
+        </div>
+      )}
       {!isDesktop && !controlsLocked && active && (!fs || !idle) && (
-        <div className={`absolute z-40 flex items-center gap-2 ${fs ? "" : "right-3"}`}
+        <div data-idle={phase} className={`pb-idle-chrome absolute z-40 flex items-center gap-2 ${fs ? "" : "right-3"}`}
           style={{
             top: rotated ? 12 : "calc(var(--sat, 0px) + 6px)",
-            right: fs ? (rotated ? "calc(var(--sab, 0px) + 56px)" : 56) : undefined,
+            right: fs ? (rotated ? "calc(var(--sab, 0px) + 60px)" : 60) : undefined,
           }}>
           {!fs && !clean && <button onClick={() => setMuted(m => !m)} aria-label={muted ? "取消静音" : "静音"}
-            className="hg-chip w-9 h-9 rounded-full flex items-center justify-center pressable elev-1">
-            {muted ? <IVolMute size={17} /> : <IVol size={17} />}
+            className="pb-round elev-1">
+            {muted ? <IVolMute size={18} /> : <IVol size={18} />}
           </button>}
           <button onClick={lockControls} aria-label="锁定播放控制" title="锁定播放控制" aria-pressed={false}
-            className="hg-chip w-9 h-9 rounded-full flex items-center justify-center pressable elev-1"><ILockF size={17} /></button>
+            className="pb-round elev-1"><ILockF size={17} /></button>
           {!fs && !clean && <button onClick={() => store.setTab("search")} aria-label="搜索"
-            className="hg-chip w-9 h-9 rounded-full flex items-center justify-center pressable elev-1"><ISearch size={18} /></button>}
+            className="pb-round elev-1"><ISearch size={18} /></button>}
         </div>
       )}
       {controlsLocked && <PlaybackLock active={active} onUnlock={() => { setControlsLocked(false); wake(); }} />}

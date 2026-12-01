@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-auto-frame"
+description = "Enables the auto_frame command without any pre-configured scope."
+commands.allow = ["auto_frame"]
+
+[[permission]]
+identifier = "deny-auto-frame"
+description = "Denies the auto_frame command without any pre-configured scope."
+commands.deny = ["auto_frame"]

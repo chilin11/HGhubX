@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 注意：extractNativeLibs 由 app 模块的打包配置决定，库清单无法左右（AGP 会覆盖）。
+         HTP 的 skel 库必须是磁盘上的真实文件，所以由 OrtRuntime.prepareLibs 在运行时从 APK 解出。 -->
+    <application>
+        <!-- Safe direct entry: accepts NO data/extras; input still requires the system picker and rights dialog. -->
+        <activity android:name="com.hghubx.video.playback.OwnedVideoActivity"
+            android:exported="true" android:theme="@android:style/Theme.Material.NoActionBar"
+            android:label="本地视频 · HTP 实验" />
+        <!-- 目标 SDK 31+ 访问 DSP 的 RPC 库需要声明；required=false：没有该库的设备照常安装，探测如实报不可用。 -->
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+    </application>
+</manifest>

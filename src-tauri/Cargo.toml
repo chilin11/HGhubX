@@ -61,6 +61,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-hgvideo = { path = "plugins/tauri-plugin-hgvideo" }
+
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6"
 objc2-ui-kit = { version = "0.3", default-features = false, features = [

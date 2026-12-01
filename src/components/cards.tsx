@@ -49,6 +49,13 @@ export function Masonry({ videos, onOpen, wide = false, gap = "gap-1" }: {
   );
 }
 
+/* 横向卡片角标：连载「连载 · 更新至 N 集」，完结「完结 · N 集」（N 取 total_episodes || episode_count） */
+export const rowBadge = (v: Pick<VideoCard, "is_finished" | "total_episodes" | "episode_count">) => {
+  const n = v.total_episodes || v.episode_count;
+  if (v.is_finished) return n ? `完结 · ${n} 集` : "完结";
+  return n ? `连载 · 更新至 ${n} 集` : "连载";
+};
+
 /* ——— 分类横向卡片 ——— */
 export function RowCard({ v, onOpen }: { v: VideoCard; onOpen: () => void }) {
   return (
@@ -56,8 +63,8 @@ export function RowCard({ v, onOpen }: { v: VideoCard; onOpen: () => void }) {
       <div className="relative w-full rounded-(--r-sm) overflow-hidden bg-s1 elev-1" style={{ paddingTop: "133%" }}>
         <Img src={v.cover} />
         <div className="absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/75 to-transparent" />
-        <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md text-[8.5px] font-bold brand-grad">
-          {v.is_finished ? "完结" : `${v.episode_count}集`}
+        <span className="absolute top-1.5 left-1.5 max-w-[calc(100%-12px)] truncate whitespace-nowrap px-1.5 py-0.5 rounded-md text-[8.5px] font-bold brand-grad">
+          {rowBadge(v)}
         </span>
         {!!v.score && (
           <span className="absolute bottom-1.5 left-1.5 text-[9px] font-bold text-amber tsh">{v.score.toFixed(1)} 分</span>

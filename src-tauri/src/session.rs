@@ -1,8 +1,38 @@
 //! 会话持久化：token + 用户资料存到应用数据目录。
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+/// 原子替换而不是原地截断；临时文件独占创建，Unix 上从创建起即为 0600。
+/// Windows 继续使用应用数据目录继承的 ACL，不声称提供凭据加密。
+fn write_session(path: &Path, session: &Session) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let text = serde_json::to_vec_pretty(session).map_err(io::Error::other)?;
+    let temp = path.with_extension(format!(
+        "json.tmp.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let written = file.write_all(&text).and_then(|_| file.sync_all());
+    drop(file);
+    let result = written.and_then(|_| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Session {
@@ -71,6 +101,8 @@ impl SessionStore {
             }
         }
         *self.file.lock().unwrap() = Some(path);
+        // 同时迁移旧版本按 umask 创建的可读文件；替换目标符号链接而不跟随写入。
+        self.persist();
     }
 
     pub fn token(&self, origin: &str) -> Option<String> {
@@ -108,11 +140,11 @@ impl SessionStore {
     }
 
     fn persist(&self) {
-        let snapshot = self.current.lock().unwrap().clone();
-        if let Some(path) = self.file.lock().unwrap().as_ref() {
-            if let Ok(text) = serde_json::to_string_pretty(&snapshot) {
-                let _ = std::fs::write(path, text);
-            }
+        // 先串行化持久化，再取最新快照，避免旧登录快照在登出后重新落盘。
+        let file = self.file.lock().unwrap();
+        if let Some(path) = file.as_ref() {
+            let snapshot = self.current.lock().unwrap().clone();
+            let _ = write_session(path, &snapshot);
         }
     }
 }

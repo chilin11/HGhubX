@@ -1,0 +1,7 @@
+{
+  "identifier": "hgvideo-owned",
+  "description": "Android 授权素材实验播放器与自动水印帧接口；不接受媒体 URL 或模型路径",
+  "platforms": ["android"],
+  "windows": ["main"],
+  "permissions": ["hgvideo:allow-open-owned", "hgvideo:allow-probe", "hgvideo:allow-auto-prepare", "hgvideo:allow-auto-frame", "hgvideo:allow-auto-stop"]
+}

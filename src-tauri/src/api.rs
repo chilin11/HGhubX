@@ -66,14 +66,18 @@ pub async fn line_state() -> Result<Value, String> {
     }))
 }
 
-/// 手动切换线路：唯一播放源固定为 huangguoai.com，只放行默认主站，其余拒绝。
+/// 只校验视频源地址（添加/编辑镜像时用）：纯本地规则，不发请求、不带凭据、不切换、不落盘。
+#[tauri::command]
+pub fn line_validate(url: String) -> Result<String, String> {
+    crate::net::validate_base(&url)
+}
+
+/// 手动切换视频源：任何通过 `normalize_base` 的 HTTPS 站点地址（禁止内网）。
+/// 地址变了就清会话：旧源的登录凭据不跟着地址走；用户添加的地址也不会变成可信来源。
 #[tauri::command]
 pub async fn line_set(state: State<'_, Api>, url: String) -> Result<String, String> {
-    let next = crate::net::normalize_base(&url)
-        .ok_or_else(|| "线路地址无效（需要纯 HTTPS 站点地址，禁止内网）".to_string())?;
-    if next != crate::net::DEFAULT_BASE {
-        return Err("唯一播放源已固定，不再支持切换线路".into());
-    }
+    // 切换阶段仍做最终校验（与添加时同一函数），不信任前端或已保存的列表
+    let next = crate::net::validate_base(&url)?;
     let previous = base();
     let applied = crate::net::set_base(&next)?;
     if previous != applied {
@@ -97,29 +101,16 @@ pub async fn line_probe(urls: Vec<String>) -> Result<Value, String> {
     Ok(crate::lines::probe(urls).await)
 }
 
-/// 自动选线：`.com` 与 `.ai` 各探一次，选通的那条、快的那条。
-///
-/// 和 [`line_set`] 的区别是**不清会话**：两个域名是同一个站点，登录态本来就通用；
-/// 自动切换如果清会话，用户每换一次网络就被踢下线，那是不能接受的。
+/// 自动选线（已停用）：保留命令签名，只返回探测结果，不切换视频源。
 #[tauri::command]
 pub async fn line_auto() -> Result<Value, String> {
     crate::net::refresh_client();
     let pick = crate::lines::auto_pick().await;
-    let chosen = pick
-        .get("base")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let previous = base();
-    let mut switched = false;
-    if !chosen.is_empty() && chosen != previous {
-        let next = crate::net::set_base(&chosen)?;
-        switched = next != previous;
-    }
+    // 自动选线已停用：只报告结果，绝不替用户切换视频源。
     Ok(json!({
-        "previous": previous,
+        "previous": base(),
         "base": crate::net::base(),
-        "switched": switched,
+        "switched": false,
         "pick": pick,
     }))
 }
@@ -132,15 +123,9 @@ pub async fn line_auto() -> Result<Value, String> {
 pub async fn line_try_main() -> Result<Value, String> {
     crate::net::refresh_client();
     let probe = crate::lines::try_main().await;
+    // 只报告，不自动切回主站：视频源只允许用户手动确认切换。
     let previous = base();
-    let mut switched = false;
-    if probe.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        let chosen = probe.get("base").and_then(Value::as_str).unwrap_or_default();
-        if !chosen.is_empty() && chosen != previous {
-            let next = crate::net::set_base(chosen)?;
-            switched = next != previous;
-        }
-    }
+    let switched = false;
     Ok(json!({
         "previous": previous,
         "base": crate::net::base(),

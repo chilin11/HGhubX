@@ -1,0 +1,12 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#root{position:fixed;inset:0}
+.pb-phone #root{inset:auto;left:0;top:0;width:390px;height:min(844px,100vh);outline:1px solid #333}</style>
+<script>
+  // ?mobile=1：在不支持设备仿真的浏览器里预置安卓 UA（必须早于模块脚本执行，isMobile 在模块加载时判定）
+  if (new URLSearchParams(location.search).has("mobile")) {
+    Object.defineProperty(navigator, "userAgent", { get: () => "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Mobile Safari/537.36" });
+    document.documentElement.classList.add("pb-phone");
+  }
+</script>
+<div id="root"></div>
+<script type="module" src="/tests/playback-redesign.tsx"></script>

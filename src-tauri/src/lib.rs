@@ -50,7 +50,10 @@ fn allowed_frontend_origin(origin: &str) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_hgvideo::init());
+    builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(
             tauri_plugin_opener::Builder::new()
@@ -180,6 +183,7 @@ pub fn run() {
             api::net_diag,
             api::line_state,
             api::line_set,
+            api::line_validate,
             api::line_mirrors,
             api::line_probe,
             api::line_auto,

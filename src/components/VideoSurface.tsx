@@ -1,9 +1,13 @@
-import { useEffect, useImperativeHandle, useRef, forwardRef, useState } from "react";
+import { useEffect, useImperativeHandle, useRef, forwardRef, useState, type ReactNode } from "react";
 import Hls from "hls.js";
 import { isLocalMedia, platform, playlist } from "../api";
 import { mediaErrorMessage } from "../mediaErrors";
 import { mediaHost, mediaResource, observeHls, usePlayerDiagnostics } from "../playbackDiagnostics";
 import { usePlaybackActivity } from "../usePlaybackActivity";
+import { ownedUrlAllowed, watermarkEligible } from "../watermark/eligibility";
+import { useWatermarkOverlay } from "../watermark/useWatermarkOverlay";
+import type { SourceKind, WmConfig, WmStatus } from "../watermark/types";
+import { AutoWatermarkBadge, useAutoWatermark } from "../watermark/autoPlayback";
 
 export type VideoHandle = {
   el: () => HTMLVideoElement | null;
@@ -39,15 +43,31 @@ type Props = {
   onError?: (msg: string) => void;
   onClick?: () => void;
   className?: string;
+  /** 来源类别，由打开路径决定。默认 upstream：保留原播放器，自动处理须单独确认权利。
+   *  owned：只接受本地文件生成的 blob: 地址，直接交给 <video>，可挂 L0 着色器画布。 */
+  sourceKind?: SourceKind;
+  /** 手动 L0 仅 owned 生效，与会话级自动 HTP 实验互斥。 */
+  watermark?: WmConfig;
+  onWatermarkStatus?: (s: WmStatus) => void;
+  /** 仅 owned：叠在画面上的层（如遮罩编辑器） */
+  children?: ReactNode;
 };
 
 /** 只负责「播」：hls.js + video 元素，控制条由外层渲染。 */
 const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   { src, poster, autoPlay = true, active = true, diagnosticContext = {}, muted = false, loop = false, fit = "contain", volume = 1, rate = 1,
-    onTime, onDuration, onSize, onPlaying, onPause, onWaiting, onEnded, onError, onClick, className = "" },
+    onTime, onDuration, onSize, onPlaying, onPause, onWaiting, onEnded, onError, onClick, className = "",
+    sourceKind = "upstream", watermark, onWatermarkStatus, children },
   ref,
 ) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const owned = sourceKind === "owned";
+  const autoWm = useAutoWatermark(videoRef, src, active, !watermark?.enabled);
+  const wm = useWatermarkOverlay({
+    videoRef, canvasRef, eligible: watermarkEligible(sourceKind) && ownedUrlAllowed(src),
+    config: watermark, srcKey: src, onStatus: onWatermarkStatus,
+  });
   const hlsRef = useRef<Hls | null>(null);
   const recoverCountRef = useRef(0);
   const recoverTimerRef = useRef<number | null>(null);
@@ -102,9 +122,14 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     video.addEventListener("resize", onVideoResize);
     if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null; }
 
-    const proxied = isLocalMedia(src);
+    if (owned && !ownedUrlAllowed(src)) {
+      trace("source.rejected", { reason: "owned_requires_blob" });
+      onError?.("只能播放本地选择的文件");
+      return () => video.removeEventListener("resize", onVideoResize);
+    }
+    const proxied = owned || isLocalMedia(src);
     const url = proxied ? src : playlist(src);
-    const useHls = !url.includes("/seg?u=");
+    const useHls = !owned && !url.includes("/seg?u=");
     trace("source.load", { engine: useHls && Hls.isSupported() ? "hls.js" : "native", auto_play: autoPlay, resource: mediaResource(src), host: mediaHost(src) });
 
     /* 换源时先把音量/倍速套回去：hls 重新 attach 后浏览器会把它们重置成默认值 */
@@ -213,7 +238,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     onError?.(mediaErrorMessage(videoRef.current?.error ?? null));
   };
 
-  return (
+  const videoEl = (
     <video
       ref={videoRef}
       poster={poster}
@@ -222,7 +247,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       muted={muted}
       loop={loop}
       onClick={onClick}
-      className={`w-full h-full bg-black ${fit === "cover" ? "object-cover" : "object-contain"} ${className}`}
+      className={`w-full h-full bg-black ${fit === "cover" ? "object-cover" : "object-contain"} `}
       style={{ opacity: ready ? 1 : 0, transition: "opacity .35s" }}
       onLoadedData={(e) => {
         const v = e.target as HTMLVideoElement;
@@ -257,6 +282,24 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       onEnded={() => { if (activity.isActive()) onEnded?.(); }}
       onError={handleVideoError}
     />
+  );
+
+  /* owned：<video> 保留负责解码、音频与时钟（不能 display:none，否则 rVFC 与解码可能停），
+     画布整帧覆盖其上。画布随换源重建（key），功能关闭时不挂载。 */
+  return (
+    <div className={`relative w-full h-full bg-black ${className}`}>
+      {videoEl}
+      {autoWm.enabled && <>
+        <canvas ref={autoWm.canvasRef} data-auto-watermark-canvas="" aria-hidden="true"
+          style={{ visibility: "hidden" }} className={`absolute inset-0 w-full h-full pointer-events-none ${fit === "cover" ? "object-cover" : "object-contain"}`} />
+        <AutoWatermarkBadge text={autoWm.text} />
+      </>}
+      {wm.canvas && (
+        <canvas key={src} ref={canvasRef} data-wm-canvas="" aria-hidden="true"
+          className={`absolute inset-0 w-full h-full bg-black pointer-events-none ${fit === "cover" ? "object-cover" : "object-contain"}`} />
+      )}
+      {children}
+    </div>
   );
 });
 

@@ -1,0 +1,303 @@
+/* ===================================================================
+   HGhubX 主导航重构样式库 (Mobile TabBar & Desktop Rail)
+   - 深色沉浸播放器搭配清晰、克制的导航
+   - 浅色主题高对比度与保读性
+   - 可访问性（聚焦环、清晰标签、触控尺寸、不阻碍视频滑动手势）
+   =================================================================== */
+
+/* ------------ 移动端底部悬浮导航栏 ------------ */
+.hg-tabbar {
+  /* 允许手势直接穿透底栏两侧与上方的空白区域，避免阻碍视频上下滑动与点击 */
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.hg-tabbar .hg-glass {
+  /* 胶囊内部恢复触控与点击交互 */
+  pointer-events: auto;
+  contain: layout style;
+  transition: background-color 280ms ease, box-shadow 280ms ease;
+}
+
+/* 深色 / 视频上方的液态玻璃胶囊 */
+.hg-tabbar-glass-dark {
+  background: rgba(22, 22, 26, 0.72);
+  box-shadow:
+    0 12px 36px rgba(0, 0, 0, 0.45),
+    0 1px 0 rgba(255, 255, 255, 0.18) inset,
+    0 0 0 0.5px rgba(255, 255, 255, 0.10);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+}
+
+/* 浅色主题下的液态玻璃胶囊 */
+.hg-tabbar-glass-light {
+  background: rgba(252, 250, 247, 0.88);
+  box-shadow:
+    0 10px 32px rgba(60, 50, 35, 0.14),
+    0 1px 0 rgba(255, 255, 255, 0.95) inset,
+    0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+}
+
+/* 选中项液滴（跟随滑动的玻璃胶囊） */
+.hg-tabbar .hg-drop {
+  pointer-events: none;
+  will-change: left;
+  border-radius: 24px;
+  transition: left 480ms cubic-bezier(.32, 1.35, .45, 1);
+}
+
+.hg-drop-dark {
+  background: rgba(255, 255, 255, 0.15);
+  box-shadow:
+    0 2px 10px rgba(0, 0, 0, 0.28),
+    0 1px 0 rgba(255, 255, 255, 0.24) inset,
+    0 0 0 0.5px rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(14px) brightness(1.15);
+  -webkit-backdrop-filter: blur(14px) brightness(1.15);
+}
+
+.hg-drop-light {
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow:
+    0 2px 10px rgba(60, 50, 35, 0.10),
+    0 1px 0 rgba(255, 255, 255, 1) inset,
+    0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+/* 移动端标签按钮 */
+.hg-tabbar-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  position: relative;
+  z-index: 1;
+  transition: transform 160ms cubic-bezier(.32, 1.35, .45, 1);
+}
+
+.hg-tabbar-btn:active {
+  transform: scale(0.94);
+}
+
+/* 键盘可访问聚焦环 */
+.hg-tabbar-btn:focus-visible {
+  outline: 2px solid var(--p-primary);
+  outline-offset: -2px;
+  border-radius: 20px;
+}
+
+/* 图标微动效 */
+.hg-tabbar-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 320ms cubic-bezier(.32, 1.35, .45, 1), color 200ms ease;
+}
+
+.hg-tabbar-btn[aria-current=\"page\"] .hg-tabbar-icon {
+  transform: scale(1.08) translateY(-1px);
+}
+
+/* 标签文本：字号升级到 11px，清晰易读 */
+.hg-tabbar-label {
+  font-size: 11px;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+  transition: color 200ms ease, font-weight 200ms ease;
+}
+
+/* 深色 / 沉浸播放器文本保读 */
+.hg-tabbar-text-dark {
+  color: rgba(255, 255, 255, 0.72);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+}
+
+.hg-tabbar-btn[aria-current=\"page\"] .hg-tabbar-text-dark {
+  color: var(--p-primary);
+  font-weight: 700;
+  text-shadow: 0 0 10px var(--p-glow), 0 1px 2px rgba(0, 0, 0, 0.55);
+}
+
+/* 浅色主题文本保读（深灰高对比） */
+.hg-tabbar-text-light {
+  color: rgba(45, 42, 38, 0.68);
+  font-weight: 500;
+}
+
+.hg-tabbar-btn[aria-current=\"page\"] .hg-tabbar-text-light {
+  color: var(--p-primary);
+  font-weight: 700;
+}
+
+
+/* ------------ 桌面端导航侧栏 (DesktopRail) ------------ */
+.win-sidebar {
+  border-right: 1px solid var(--p-s2);
+  transition: width 240ms cubic-bezier(.2, .9, .3, 1), background-color 200ms ease;
+}
+
+html.theme-light .win-sidebar {
+  border-right-color: rgba(0, 0, 0, 0.07);
+}
+
+/* 搜索启动按钮 */
+.win-search-launch {
+  position: relative;
+  transition: background-color 180ms ease, color 180ms ease, transform 140ms ease, box-shadow 180ms ease;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.win-search-launch:active {
+  transform: scale(0.985);
+}
+
+.win-search-launch:focus-visible {
+  outline: 2px solid var(--p-primary);
+  outline-offset: 1px;
+}
+
+.win-search-launch.is-selected {
+  background: var(--p-s3);
+  color: var(--p-on);
+  font-weight: 600;
+}
+
+.win-search-launch.is-selected::before {
+  content: \"\";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3.5px;
+  border-radius: 0 3px 3px 0;
+  background: var(--p-primary);
+  box-shadow: 0 0 8px var(--p-glow);
+}
+
+.win-sidebar.is-compact .win-search-launch.is-selected::before {
+  left: 4px;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 2px;
+}
+
+/* 桌面导航项 */
+.win-nav-item {
+  min-height: 42px;
+  transition: background-color 160ms ease, color 160ms ease, transform 140ms ease;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.win-nav-item:active {
+  transform: scale(0.985);
+}
+
+.win-nav-item:focus-visible {
+  outline: 2px solid var(--p-primary);
+  outline-offset: 1px;
+}
+
+.win-nav-item .win-nav-symbol {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 200ms cubic-bezier(.32, 1.35, .45, 1), color 180ms ease;
+}
+
+.win-nav-item.is-selected {
+  background: var(--p-s3);
+  color: var(--p-on);
+  font-weight: 600;
+}
+
+.win-nav-item.is-selected .win-nav-symbol {
+  color: var(--p-primary);
+}
+
+.win-nav-item.is-selected::before {
+  content: \"\";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3.5px;
+  border-radius: 0 3px 3px 0;
+  background: var(--p-primary);
+  box-shadow: 0 0 8px var(--p-glow);
+}
+
+/* 紧凑侧栏模式下的导航项微调 */
+.win-sidebar.is-compact .win-nav-item.is-selected::before {
+  left: 4px;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 2px;
+}
+
+/* 桌面账户卡片 */
+.win-account {
+  cursor: pointer;
+  transition: background-color 160ms ease, transform 140ms ease;
+}
+
+.win-account:active {
+  transform: scale(0.985);
+}
+
+.win-account:focus-visible {
+  outline: 2px solid var(--p-primary);
+  outline-offset: 1px;
+}
+
+/* 顶部标题栏操作按钮 */
+.win-caption-tool {
+  cursor: pointer;
+  transition: background-color 160ms ease, transform 140ms ease;
+}
+
+.win-caption-tool:active {
+  transform: scale(0.94);
+}
+
+.win-caption-tool:focus-visible {
+  outline: 2px solid var(--p-primary);
+  outline-offset: -1px;
+}
+
+/* 减少动效模式 */
+@media (prefers-reduced-motion: reduce) {
+  .hg-tabbar .hg-glass,
+  .hg-tabbar .hg-drop,
+  .hg-tabbar-btn,
+  .hg-tabbar-icon,
+  .win-sidebar,
+  .win-search-launch,
+  .win-nav-item,
+  .win-account,
+  .win-caption-tool {
+    transition: none !important;
+  }
+}
+
+/* 首页底栏与首页播放控件同步闲置淡化（透明度来自设置，见 playback-redesign.css 的 .pb-idle-chrome） */
+.hg-tabbar .hg-glass.pb-idle-chrome { transition: background-color 280ms ease, box-shadow 280ms ease, opacity 240ms ease-in; }
+.hg-tabbar .hg-glass.pb-idle-chrome[data-idle="visible"] { transition: background-color 280ms ease, box-shadow 280ms ease, opacity 120ms ease-out; }

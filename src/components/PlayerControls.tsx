@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { fmtTime } from "../api";
 import { useSeekInput } from "../useSeekInput";
-import { ICheck, ICompress, IExpand, ILockF, INext, IPauseF, IPip, IPlayF, ITheater, IVertSwap, IVol, IVolMute } from "../icons";
+import { ICheck, ICompress, IExpand, IList, ILockF, INext, IPauseF, IPip, IPlayF, ITheater, IVertSwap, IVol, IVolMute } from "../icons";
+import "../playback-redesign.css";
 
 type Props = {
   paused: boolean;
@@ -31,6 +32,9 @@ type Props = {
   onFullscreen: () => void;
   onNext?: () => void;
   onToggleSwipe?: () => void;
+  /** 可选：当前集数文案（如「第 3 / 20 集」），点击打开选集 */
+  episodeLabel?: string;
+  onEpisodes?: () => void;
 };
 
 const clock = (s: number) => fmtTime(Math.max(0, s || 0)).padStart(5, "0");
@@ -38,6 +42,7 @@ const clock = (s: number) => fmtTime(Math.max(0, s || 0)).padStart(5, "0");
 export default function PlayerControls({
   paused, time, duration, buffered = 0, rate, muted, volume, theater = false, fullscreen = false,
   visible = true, seekEnabled = true, seekKey, nextDisabled = false, nextTitle = "下一个", swipeEp = false, onToggle, onSeek, onSeekInteraction, onRate, onMute, onVolume, onPip, onLock, onTheater, onFullscreen, onNext, onToggleSwipe,
+  episodeLabel, onEpisodes,
 }: Props) {
   const [speedOpen, setSpeedOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -53,7 +58,7 @@ export default function PlayerControls({
   }, [speedOpen]);
 
   return (
-    <div ref={boxRef} className={`desktop-controls ${fullscreen ? "is-fullscreen" : ""} ${visible ? "" : "is-hidden"}`}
+    <div ref={boxRef} className={`desktop-controls pb-controls ${fullscreen ? "is-fullscreen" : ""} ${visible ? "" : "is-hidden"}`}
       onPointerDown={(e) => e.stopPropagation()}>
       <div className={`desktop-seek ${seekEnabled ? "is-seekable" : ""}`}>
         <div className="desktop-seek-track">
@@ -72,13 +77,19 @@ export default function PlayerControls({
             <INext size={18} strokeWidth={1.7} />
           </button>
         )}
-        {onToggleSwipe && (
-          <button className={`player-control ${swipeEp ? "is-on" : ""}`} aria-label="上下划切集" aria-pressed={swipeEp}
-            data-tooltip={swipeEp ? "上下划切集：开" : "上下划切集：关"} onClick={onToggleSwipe}>
-            <IVertSwap size={19} strokeWidth={1.7} />
+        <span className="player-timecode"><span>{clock(seek.time)}</span><span className="player-time-separator">/</span>{clock(duration)}</span>
+        {episodeLabel && (
+          <button className="player-control pb-ctl-label" aria-label={`选集，当前${episodeLabel}`} data-tooltip="选集 E"
+            disabled={!onEpisodes} onClick={onEpisodes}>
+            <IList size={16} strokeWidth={1.7} /><span>{episodeLabel}</span>
           </button>
         )}
-        <span className="player-timecode"><span>{clock(seek.time)}</span><span className="player-time-separator">/</span>{clock(duration)}</span>
+        {onToggleSwipe && (
+          <button className={`player-control pb-ctl-label ${swipeEp ? "is-on" : ""}`} aria-label="上下划切集" aria-pressed={swipeEp}
+            data-tooltip={swipeEp ? "↑↓ 切换剧集（点按关闭）" : "↑↓ 切换短剧（点按改为切集）"} onClick={onToggleSwipe}>
+            <IVertSwap size={17} strokeWidth={1.7} /><span>切集</span><small>{swipeEp ? "开" : "关"}</small>
+          </button>
+        )}
         <div className="player-control-spacer" />
         <div className="player-speed-slot">
           <button className={`player-control player-speed ${rate !== 1 ? "is-on" : ""}`} aria-label="倍速" aria-expanded={speedOpen}

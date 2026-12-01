@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-auto-stop"
+description = "Enables the auto_stop command without any pre-configured scope."
+commands.allow = ["auto_stop"]
+
+[[permission]]
+identifier = "deny-auto-stop"
+description = "Denies the auto_stop command without any pre-configured scope."
+commands.deny = ["auto_stop"]

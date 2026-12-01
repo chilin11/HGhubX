@@ -1,7 +1,8 @@
 //! 网络层：与上游站点对话。
 //!
-//! 站点把全部 `/api/**` 调用收敛成 `POST /api/edge/request` 的信封，
-//! 我们只实现这一个入口，其余接口都是「填 path」。
+//! 业务接口按原始 `method + /api/**` 直接请求当前线路。
+//! 旧版单入口信封 `POST /api/edge/request` 已被上游停用（HTTP 503「接口已停用」），
+//! 不能再作为传输层；`edge()` 保留原名与安全检查，只换掉传输方式。
 //!
 //! # 代理（用户反馈「浏览器能开、HGhubX 打不开」的根因就在这里）
 //!
@@ -22,8 +23,6 @@
 //! `net_diag` 命令会输出 DNS/HTTP/环境变量与探测到的代理（脱敏）快照。
 
 use crate::network_policy;
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -48,38 +47,54 @@ pub fn base() -> String {
         .unwrap_or_else(|_| DEFAULT_BASE.to_string())
 }
 
-/// 线路必须是纯 HTTPS origin，不允许路径、认证、查询串或片段。
-pub fn normalize_base(raw: &str) -> Option<String> {
-    let parsed = network_policy::parse_target(raw.trim()).ok()?;
-    if parsed.scheme() != "https"
-        || parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return None;
+/// 视频源地址的最终校验（纯本地：不发请求、不读凭据），返回规整后的 origin 或字段级错误。
+/// 线路必须是纯 HTTPS origin，不允许认证、路径、查询串或片段；主机名/IP 规则沿用
+/// `network_policy::parse_target`（随严格安全模式收紧）。添加镜像与切换共用这一个函数。
+pub fn validate_base(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("请输入地址".into());
     }
-    Some(parsed.origin().ascii_serialization())
+    let parsed = network_policy::parse_target(text)?;
+    if parsed.scheme() != "https" {
+        return Err("仅支持 https:// 开头的地址".into());
+    }
+    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("只填写站点地址，不要带路径或参数".into());
+    }
+    Ok(parsed.origin().ascii_serialization())
 }
 
-/// 哪些 origin 允许携带凭据：两个固定入口，加上发布页推荐过、且当前可能作为线路的镜像。
+/// 线路必须是纯 HTTPS origin，不允许路径、认证、查询串或片段。
+pub fn normalize_base(raw: &str) -> Option<String> {
+    validate_base(raw).ok()
+}
+
+/// 哪些 origin 允许携带凭据：两个固定入口，加上已验证的可信镜像（当前为空）。
 ///
-/// 国内网络连不上 `.com`，只能用镜像；镜像和主站是同一后端、同一个账号体系。
-/// 只认发布页真的给过的地址（见 [`crate::lines::is_trusted_mirror`]），
-/// 用户手填的任意域名依旧会被严格模式拦下。
+/// 用户在「视频源」里手填的地址即使被选中、落盘并在重启后恢复，也不在此列，
+/// 严格模式下不会向它发送登录凭据。
 pub fn trusted_auth_origin(origin: &str) -> bool {
     matches!(origin, "https://huangguoai.com" | "https://huangguoai.ai")
         || crate::lines::is_trusted_mirror(origin)
 }
 
-/// 启动时绑定线路：唯一播放源固定为 huangguoai.com，不再恢复旧 line.json
-/// （升级前用户可能停在镜像），直接清掉旧配置，base 恒为 DEFAULT_BASE。
+/// 从 line.json 取出上次手动选择的视频源；内容无效（非 HTTPS、带路径、内网、损坏）时返回 None。
+fn persisted_base(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    normalize_base(value.get("base")?.as_str()?)
+}
+
+/// 启动时绑定线路：恢复 line.json 里上次手动选择的视频源；文件缺失或无效时回退主站。
+/// 恢复的地址不会因此变成可信来源；会话仍按 origin 精确匹配（`session.rs`）。
 pub fn bind_base(dir: &std::path::Path) {
     network_policy::bind_security(dir);
     let path = dir.join("line.json");
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {}
+    let restored = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| persisted_base(&raw));
+    if let Ok(mut cur) = BASE.write() {
+        *cur = restored.unwrap_or_else(|| DEFAULT_BASE.to_string());
     }
     if let Ok(mut f) = BASE_FILE.write() {
         *f = Some(path);
@@ -91,12 +106,15 @@ pub fn set_base(url: &str) -> Result<String, String> {
     let next = normalize_base(url)
         .ok_or_else(|| "线路地址无效（需要纯 HTTPS 站点地址，禁止内网）".to_string())?;
     let previous = base();
-    crate::lines::remember_line(&next);
+    // 先落盘再生效：写失败就保持原源，避免「切换成功但重启又回到旧源」。
+    if let Some(path) = BASE_FILE.read().ok().and_then(|p| p.clone()) {
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json!({ "v": 2, "base": next }).to_string())
+            .and_then(|_| std::fs::rename(&tmp, &path))
+            .map_err(|e| format!("保存视频源失败：{e}"))?;
+    }
     if let Ok(mut cur) = BASE.write() {
         *cur = next.clone();
-    }
-    if let Some(path) = BASE_FILE.read().ok().and_then(|p| p.clone()) {
-        let _ = std::fs::write(path, json!({ "base": next }).to_string());
     }
     if previous != next {
         crate::playback_log::record(
@@ -472,10 +490,16 @@ pub fn heal_client(reason: &str) {
 /// 真正的原因（dns error / connection refused / invalid peer certificate）
 /// 藏在 `source()` 链里。展开成一行，界面和 debug.log 才有排查价值。
 pub fn err_text(e: &reqwest::Error) -> String {
-    let mut out = e.to_string();
+    // reqwest 的 Display 包含完整 URL；错误会落盘并出现在「复制诊断」中，
+    // 因此不能把媒体签名查询串、账号路径等写入日志。
+    let redact = |text: String| match e.url() {
+        Some(target) => text.replace(target.as_str(), "[目标地址已隐藏]"),
+        None => text,
+    };
+    let mut out = redact(e.to_string());
     let mut src = std::error::Error::source(e);
     while let Some(s) = src {
-        let t = s.to_string();
+        let t = redact(s.to_string());
         if !t.is_empty() && !out.contains(&t) {
             out.push_str(" ← ");
             out.push_str(&t);
@@ -874,7 +898,7 @@ fn edge_operation(path: &str) -> &'static str {
     }
 }
 
-/// 仅无请求体、无凭据的逻辑 GET 可以迁移网关；信封本身仍使用 POST。
+/// 仅无请求体、无凭据的 GET 可以跟随重定向；带凭据或请求体的请求一律拒绝。
 fn edge_redirect_target(
     current: &url::Url,
     status: u16,
@@ -887,7 +911,8 @@ fn edge_redirect_target(
     network_policy::redirect_target(current, location)
 }
 
-/// 业务请求：走边缘信封。
+/// 业务请求：`{origin}{path}` 直连，方法与 JSON 请求体原样发送。
+/// 旧信封入口已停用，这里不再回退到它，避免每次请求先吃一轮 503 重试。
 pub async fn edge(
     origin: &str,
     method: &str,
@@ -906,21 +931,14 @@ pub async fn edge(
     {
         return Err("镜像线路仅供游客浏览；登录/注册请切换到固定线路".into());
     }
-    let (encoded, ctype) = match &body {
-        Some(v) => (
-            B64.encode(serde_json::to_vec(v).map_err(|e| e.to_string())?),
-            "application/json",
-        ),
-        None => (String::new(), ""),
-    };
-    let envelope = json!({
-        "method": method,
-        "path": path,
-        "body": encoded,
-        "content_type": ctype,
-    });
+    if !path.starts_with("/api/") {
+        return Err("业务接口路径无效".into());
+    }
+    let http_method = reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+        .map_err(|_| "业务接口方法无效".to_string())?;
+    let payload = body.clone();
 
-    let url = format!("{cur}/api/edge/request");
+    let url = format!("{cur}{path}");
     let referer = format!("{cur}/");
     let token = token.map(|s| s.to_string());
 
@@ -938,7 +956,8 @@ pub async fn edge(
     let value = with_retry(can_retry, || {
         attempt += 1;
         let attempt = attempt;
-        let envelope = envelope.clone();
+        let payload = payload.clone();
+        let http_method = http_method.clone();
         let token = token.clone();
         let url = url.clone();
         let referer = referer.clone();
@@ -957,10 +976,12 @@ pub async fn edge(
                     let (target, client) = client_for(next.as_str()).await?;
                     target_host = target.host_str().unwrap_or("").to_string();
                     let mut req = client
-                        .post(target.clone())
+                        .request(http_method.clone(), target.clone())
                         .header("Accept", "application/json")
-                        .header("Referer", &referer)
-                        .json(&envelope);
+                        .header("Referer", &referer);
+                    if let Some(v) = payload.as_ref() {
+                        req = req.json(v);
+                    }
                     if let Some(t) = token.as_deref() {
                         if !t.is_empty() {
                             req = req.header("Authorization", format!("Bearer {t}"));
@@ -973,7 +994,7 @@ pub async fn edge(
                     let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
                     response_kind = if ctype.contains("json") { "json" } else if ctype.contains("html") { "html" } else { "other" };
                     gateway = if resp.headers().contains_key("x-amz-cf-id") { "cloudfront" } else if resp.headers().contains_key("cf-ray") { "cloudflare" } else { "other" };
-                    // 逐跳重建并检查客户端；不自动把信封 POST 改成无信封 GET。
+                    // 逐跳重建并检查客户端；只有无凭据、无请求体的 GET 才跟随重定向。
                     if status.is_redirection() {
                         if hop == 5 {
                             return Err("重定向次数超过限制".into());
@@ -1322,6 +1343,75 @@ mod tests {
                 .unwrap_err();
             assert!(err.contains("镜像线路仅供游客浏览"));
         }
+    }
+
+    #[test]
+    fn persisted_line_only_restores_safe_https_origins() {
+        assert_eq!(
+            persisted_base(r#"{"v":2,"base":"https://Mirror.Example"}"#),
+            Some("https://mirror.example".into())
+        );
+        assert_eq!(
+            persisted_base(r#"{"base":"https://huangguoai.com"}"#),
+            Some(DEFAULT_BASE.into())
+        );
+        for raw in [
+            r#"{"base":"http://mirror.example"}"#,
+            r#"{"base":"https://mirror.example/path"}"#,
+            r#"{"base":"https://192.168.1.2"}"#,
+            r#"{"base":42}"#,
+            "not json",
+        ] {
+            assert_eq!(persisted_base(raw), None, "{raw}");
+        }
+        assert!(!trusted_auth_origin("https://mirror.example"));
+    }
+
+    #[test]
+    fn validate_base_reports_field_errors_without_network() {
+        assert_eq!(validate_base(" https://Mirror.Example:443/ "), Ok("https://mirror.example".into()));
+        assert_eq!(validate_base("").unwrap_err(), "请输入地址");
+        assert_eq!(validate_base("http://mirror.example").unwrap_err(), "仅支持 https:// 开头的地址");
+        for raw in ["https://mirror.example/a", "https://mirror.example/?q=1", "https://mirror.example/#x"] {
+            assert_eq!(validate_base(raw).unwrap_err(), "只填写站点地址，不要带路径或参数", "{raw}");
+        }
+        assert!(validate_base("https://user:pw@mirror.example").is_err());
+        assert!(validate_base("not a url").is_err());
+        assert_eq!(normalize_base("https://mirror.example/a"), None);
+    }
+
+    #[tokio::test]
+    async fn business_paths_outside_api_are_rejected_before_network() {
+        for path in ["/", "//example.com/api/videos", "api/videos"] {
+            let err = edge(DEFAULT_BASE, "GET", path, None, None).await.unwrap_err();
+            assert_eq!(err, "业务接口路径无效", "{path}");
+        }
+    }
+
+    /// 联网测试：默认跳过，手动 `cargo test --lib live_guest_browse_chain -- --ignored`。
+    /// 验证旧信封入口停用后，游客浏览链路（片单 → 详情 → 播放地址）直连可用。
+    #[tokio::test]
+    #[ignore = "联网测试：依赖上游公开游客接口"]
+    async fn live_guest_browse_chain() {
+        let feed = edge(DEFAULT_BASE, "GET", "/api/videos?page=1&size=1", None, None)
+            .await
+            .expect("feed");
+        let id = feed["items"][0]["id"].as_i64().expect("feed item id");
+        let detail = edge(DEFAULT_BASE, "GET", &format!("/api/videos/{id}"), None, None)
+            .await
+            .expect("detail");
+        assert!(detail["title"].as_str().is_some_and(|s| !s.is_empty()));
+        let play = edge(
+            DEFAULT_BASE,
+            "POST",
+            &format!("/api/videos/{id}/episodes/1/playback"),
+            Some(json!({})),
+            None,
+        )
+        .await
+        .expect("playback");
+        assert!(play["streams"]["main"].as_str().is_some_and(|s| s.starts_with("https://")));
+        println!("guest browse chain ok: feed/detail/playback");
     }
 
     #[tokio::test]

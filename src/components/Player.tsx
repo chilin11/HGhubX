@@ -6,6 +6,7 @@ import { mediaHost, mediaResource, observeHls, usePlayerDiagnostics } from "../p
 import { usePlaybackActivity } from "../usePlaybackActivity";
 import { useSeekInput } from "../useSeekInput";
 import PlaybackLock from "./PlaybackLock";
+import { AutoWatermarkBadge, useAutoWatermark } from "../watermark/autoPlayback";
 import { ICompress, IExpand, ILockF, IPauseF, IPlayF, IVol, IVolMute } from "../icons";
 
 type Props = {
@@ -29,6 +30,7 @@ export default function Player({
   onTogglePlay, onToggleMute, controls = true, className = "", diagnosticContext = {},
 }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const autoWm = useAutoWatermark(videoRef, src, active);
   const wrapRef = useRef<HTMLDivElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const recoverCountRef = useRef(0);
@@ -218,6 +220,11 @@ export default function Player({
         }}
       />
 
+      {autoWm.enabled && <>
+        <canvas ref={autoWm.canvasRef} data-auto-watermark-canvas="" aria-hidden="true" style={{ visibility: "hidden" }}
+          className="absolute inset-0 w-full h-full object-contain pointer-events-none" />
+        <AutoWatermarkBadge text={autoWm.text} />
+      </>}
       {errMsg && (
         <div className="absolute left-2 top-2 z-30 max-w-[80%] rounded bg-black/70 px-2 py-1 text-[10px] leading-tight text-red-300 break-all">
           {errMsg}

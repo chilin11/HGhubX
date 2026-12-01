@@ -1,0 +1,47 @@
+/* Scoped to the settings page; theme colors remain supplied by the app. */
+.settings-page .settings-section-title {
+  margin: 1.35rem 0 0.5rem;
+  padding: 0 0.25rem;
+  color: var(--p-on);
+  font-size: 0.875rem;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.settings-page .settings-section-card {
+  overflow: hidden;
+}
+
+.settings-page .settings-section-card > .flex,
+.settings-page .settings-section-card > button {
+  min-height: 4.5rem;
+  padding-top: 0.875rem;
+  padding-bottom: 0.875rem;
+}
+
+.settings-page .settings-section-card > .flex > span:first-child,
+.settings-page .settings-section-card > button > span:first-child,
+.settings-page .settings-section-card button[aria-pressed] {
+  flex-shrink: 0;
+}
+
+.settings-page .settings-section-card [class*="text-[12.5px]"] {
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.settings-page .settings-section-card [class*="text-[10.5px]"],
+.settings-page .settings-section-card [class*="text-[11px]"] {
+  font-size: 0.75rem;
+  line-height: 1.55;
+}
+
+.settings-page .settings-section-card [class*="text-[12.5px]"] + [class*="text-[10.5px]"] {
+  margin-top: 0.2rem;
+}
+
+.settings-page .settings-section-card button:focus-visible {
+  outline: 2px solid var(--p-primary);
+  outline-offset: -2px;
+}

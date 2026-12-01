@@ -70,10 +70,14 @@ export const setNetObserver = (fn: NetObserver | null) => { netObserver = fn; };
 const notifyNet = (r: Parameters<NetObserver>[0]) => {
   try { netObserver?.(r); } catch { /* 观察者不能影响请求本身 */ }
 };
-const failMessage = (msg: string, status?: string) =>
-  status
-    ? `服务器请求失败（HTTP ${status}），请稍后重试或在设置中切换线路`
-    : msg.length > 140 ? `${msg.slice(0, 140)}…` : msg;
+/** 统一错误文案：503 / 其他 5xx / 其他状态码 / 纯网络失败 */
+export const failMessage = (msg: string, status?: string) => {
+  if (status === "503") return "服务器暂时不可用（HTTP 503），可稍后重试或切换视频源";
+  if (status && status.startsWith("5")) return `服务器出错（HTTP ${status}），可稍后重试或切换视频源`;
+  if (status) return `服务器请求失败（HTTP ${status}），请稍后重试或切换视频源`;
+  if (NET_FAIL.test(msg)) return "网络连接失败，请检查网络或切换视频源";
+  return msg.length > 140 ? `${msg.slice(0, 140)}…` : msg;
+};
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const once = () => invoke(cmd, args) as Promise<T>;
@@ -188,6 +192,9 @@ export const api = {
   /* 线路（数据源）：固定线路写死在 Rust 侧，镜像线路从地址发布页拉、推荐镜像从发布入口页拉 */
   lineState: () => call<LineState>("line_state"),
   lineSet: (url: string) => call<string>("line_set", { url }),
+  /** 只校验视频源地址（与切换同一套 Rust 规则；不发请求、不带凭据、不切换）。错误原样给字段显示。 */
+  lineValidate: (url: string) =>
+    invoke<string>("line_validate", { url }).catch((e) => { throw new Error(typeof e === "string" ? e : "地址校验失败"); }),
   lineMirrors: () => call<LineMirrors>("line_mirrors"),
   lineProbe: (urls: string[]) => call<LineProbe[]>("line_probe", { urls }),
   lineAuto: () => call<LineAuto>("line_auto"),

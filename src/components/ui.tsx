@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { cover } from "../api";
 import { useStore } from "../store";
+import { pushBack } from "../back";
 import { IBoltF, ICheck, IClose, IGlobe, IHeartF, ISparkF, IStarF } from "../icons";
 
 /* ——— 头像 ——— */
@@ -20,8 +21,19 @@ export function Avatar({ hue = 250, icon, name, size = 40, ring = false, classNa
   );
 }
 
+/** 打开期间把「关闭」压入返回栈：安卓系统返回先关弹层，再退页面。 */
+export function useBackLayer(open: boolean, onClose: () => void) {
+  const ref = useRef(onClose);
+  ref.current = onClose;
+  useEffect(() => {
+    if (!open) return undefined;
+    return pushBack(() => { ref.current(); return true; });
+  }, [open]);
+}
+
 /* ——— 底部弹层 ——— */
 export function Sheet({ open, onClose, children, z = "z-40" }: { open: boolean; onClose: () => void; children: React.ReactNode; z?: string }) {
+  useBackLayer(open, onClose);
   const [render, setRender] = useState(open);
   useEffect(() => {
     if (open) setRender(true);
@@ -43,6 +55,7 @@ export function Sheet({ open, onClose, children, z = "z-40" }: { open: boolean; 
 
 /* ——— 居中弹窗 ——— */
 export function Modal({ open, onClose, children, width = 340 }: { open: boolean; onClose: () => void; children: React.ReactNode; width?: number }) {
+  useBackLayer(open, onClose);
   const [render, setRender] = useState(open);
   useEffect(() => {
     if (open) setRender(true);

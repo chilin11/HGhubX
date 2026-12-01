@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api, platform as envPlatform } from "./api";
 import { isStrictSecurity, setStrictSecurity as setHtmlStrictSecurity } from "./html";
+import { normalizeChecks, normalizeSources, type SourceCheck, type SourceEntry } from "./sources";
 import type { User } from "./types";
 
 export type Platform = "android" | "ios" | "windows" | "macos" | "linux";
@@ -33,7 +34,11 @@ export type Page =
   | { kind: "tags"; key: string }
   | { kind: "tag"; key: string; tag: string; name: string }
   | { kind: "following"; key: string }
-  | { kind: "user"; key: string; id: number; name?: string };
+  | { kind: "user"; key: string; id: number; name?: string }
+  /** 自有本地素材播放页：唯一可开启水印处理的入口 */
+  | { kind: "owned"; key: string }
+  /** 视频源管理（站点源 + 预留插件源） */
+  | { kind: "sources"; key: string };
 
 export type PageInput =
   | { kind: "feed"; videoIds: number[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number }
@@ -47,7 +52,9 @@ export type PageInput =
   | { kind: "tags" }
   | { kind: "tag"; tag: string; name: string }
   | { kind: "following" }
-  | { kind: "user"; id: number; name?: string };
+  | { kind: "user"; id: number; name?: string }
+  | { kind: "owned" }
+  | { kind: "sources" };
 
 export type Toast = {
   id: number;
@@ -73,12 +80,33 @@ type Persist = {
   swipeEp: boolean;
   /** 优先高清：有 HEVC 就用 HEVC，播不了自动回退标准 */
   preferHevc: boolean;
+  /** 播放控件闲置自动淡化的秒数：0=关闭 */
+  idleSecs: IdleSecs;
+  /** 淡化时的透明度百分比（10–90），不透明度 = 1 - 值/100 */
+  idleTransparency: number;
+  /** 视频源列表（站点源）；当前源以 Rust line_state().base 为准，不在这里另存 */
+  sources: SourceEntry[];
+  /** 每个地址最近一次检测结果 */
+  sourceChecks: Record<string, SourceCheck>;
+  /** 启动时打开的页面（下次启动生效；无效旧值回到首页） */
+  startupTab: Tab;
+};
+
+export const TABS: Tab[] = ["home", "search", "category", "profile"];
+const validTab = (t: unknown): Tab => (TABS.includes(t as Tab) ? (t as Tab) : "home");
+
+export type IdleSecs = 0 | 3 | 5 | 10;
+export const IDLE_CHOICES: IdleSecs[] = [0, 3, 5, 10];
+const clampTransparency = (n: unknown) => {
+  const v = Math.round(Number(n) / 5) * 5;
+  return Number.isFinite(v) ? Math.min(90, Math.max(10, v)) : 60;
 };
 
 const LS = "hghub_app_v1";
 const DEFAULTS: Persist = {
   likes: [], favs: [], history: [], follows: [],
   muted: true, muteOnStartup: true, volume: 0.7, searchHist: [], swipeEp: true, preferHevc: false,
+  idleSecs: 3, idleTransparency: 60, sources: [], sourceChecks: {}, startupTab: "home",
 };
 
 /** 旧版本 history 是 number[]，读出来时升级成带进度的结构 */
@@ -101,7 +129,7 @@ function normalizeHistory(raw: unknown): WatchProgress[] {
 function loadPersist(): Persist {
   try {
     const raw = localStorage.getItem(LS);
-    if (!raw) return DEFAULTS;
+    if (!raw) return { ...DEFAULTS, sources: normalizeSources([]) };
     const p = { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Persist>) };
     // 只在启动时应用；本次使用中取消静音不会关闭此偏好。
     const muteOnStartup = p.muteOnStartup !== false;
@@ -114,9 +142,15 @@ function loadPersist(): Persist {
         localStorage.setItem("hghub_swipe_ep_v2", "1");
       }
     } catch { /* ignore */ }
-    return { ...p, swipeEp, muteOnStartup, muted: muteOnStartup || p.muted === true, history: normalizeHistory(p.history) };
+    const idleSecs = (IDLE_CHOICES as number[]).includes(Number(p.idleSecs)) ? (Number(p.idleSecs) as IdleSecs) : 3;
+    return {
+      ...p, swipeEp, muteOnStartup, muted: muteOnStartup || p.muted === true, history: normalizeHistory(p.history),
+      idleSecs, idleTransparency: clampTransparency(p.idleTransparency),
+      sources: normalizeSources(p.sources), sourceChecks: normalizeChecks(p.sourceChecks),
+      startupTab: validTab(p.startupTab),
+    };
   } catch {
-    return DEFAULTS;
+    return { ...DEFAULTS, sources: normalizeSources([]) };
   }
 }
 
@@ -163,6 +197,11 @@ type Store = {
   toasts: Toast[]; toast: (msg: string, icon?: Toast["icon"]) => void;
   /** 线路切换计数：变了就让列表页重挂载，重新拉一遍数据 */
   lineEpoch: number;
+  idleSecs: IdleSecs; setIdleSecs: (s: IdleSecs) => void;
+  startupTab: Tab; setStartupTab: (t: Tab) => void;
+  idleTransparency: number; setIdleTransparency: (n: number) => void;
+  sources: SourceEntry[]; setSources: (fn: (list: SourceEntry[]) => SourceEntry[]) => void;
+  sourceChecks: Record<string, SourceCheck>; setSourceChecks: (fn: (m: Record<string, SourceCheck>) => Record<string, SourceCheck>) => void;
 };
 
 const Ctx = createContext<Store>(null as unknown as Store);
@@ -172,7 +211,8 @@ let seq = 0;
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [p, setP] = useState<Persist>(loadPersist);
   const [theme, setThemeState] = useState<Theme>(readTheme);
-  const [tab, setTabRaw] = useState<Tab>("home");
+  /* 启动入口只在挂载时读取一次：改设置不影响当前导航，下次启动生效 */
+  const [tab, setTabRaw] = useState<Tab>(() => p.startupTab);
   const [stack, setStack] = useState<Page[]>([]);
   const [user, setUser] = useState<User | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
@@ -264,7 +304,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
    * 挂载时拉一次，所以这里给一个递增的 key，让它们重挂载、重新请求。
    */
   useEffect(() => {
-    const bump = () => setLineEpoch((n) => n + 1);
+    /* 旧源的内容页（播放页、频道、帖子…）留着会继续拿旧源的 id 去新源请求：
+       只保留设置与视频源这类非内容页，其余一并关闭。 */
+    const bump = () => {
+      setLineEpoch((n) => n + 1);
+      setStack((s) => s.filter((pg) => pg.kind === "settings" || pg.kind === "sources"));
+    };
     window.addEventListener("hg:line-changed", bump);
     return () => window.removeEventListener("hg:line-changed", bump);
   }, []);
@@ -354,6 +399,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setPreferHevc = useCallback((on: boolean) => {
     setP((s) => ({ ...s, preferHevc: on }));
   }, []);
+  const setStartupTab = useCallback((t: Tab) => {
+    setP((s) => ({ ...s, startupTab: validTab(t) }));
+  }, []);
+  const setIdleSecs = useCallback((idleSecs: IdleSecs) => {
+    setP((s) => ({ ...s, idleSecs }));
+  }, []);
+  const setIdleTransparency = useCallback((n: number) => {
+    setP((s) => ({ ...s, idleTransparency: clampTransparency(n) }));
+  }, []);
+  const setSources = useCallback((fn: (list: SourceEntry[]) => SourceEntry[]) => {
+    setP((s) => ({ ...s, sources: normalizeSources(fn(s.sources)) }));
+  }, []);
+  const setSourceChecks = useCallback((fn: (m: Record<string, SourceCheck>) => Record<string, SourceCheck>) => {
+    setP((s) => ({ ...s, sourceChecks: normalizeChecks(fn(s.sourceChecks)) }));
+  }, []);
   const setVolume = useCallback((v: number) => {
     const volume = Math.max(0, Math.min(1, v));
     setP((s) => ({ ...s, volume, muted: volume === 0 }));
@@ -375,10 +435,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     searchHist: p.searchHist, addSearch, clearSearchHist,
     strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
     toasts, toast, lineEpoch,
+    idleSecs: p.idleSecs, setIdleSecs, startupTab: p.startupTab, setStartupTab, idleTransparency: p.idleTransparency, setIdleTransparency,
+    sources: p.sources, setSources, sourceChecks: p.sourceChecks, setSourceChecks,
   }), [theme, tab, setTab, stack, push, pop, user, loginOpen, logout,
     p, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, addHistory, clearHistory,
     setMuted, setMuteOnStartup, setSwipeEp, setPreferHevc, setVolume, addSearch, clearSearchHist, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
-    toasts, toast, lineEpoch, theater, setTheater, fs, setFs, clean, setClean]);
+    toasts, toast, lineEpoch, theater, setTheater, fs, setFs, clean, setClean,
+    setIdleSecs, setIdleTransparency, setSources, setSourceChecks, setStartupTab]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

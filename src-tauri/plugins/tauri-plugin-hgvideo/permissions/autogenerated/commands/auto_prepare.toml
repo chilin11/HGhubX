@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-auto-prepare"
+description = "Enables the auto_prepare command without any pre-configured scope."
+commands.allow = ["auto_prepare"]
+
+[[permission]]
+identifier = "deny-auto-prepare"
+description = "Denies the auto_prepare command without any pre-configured scope."
+commands.deny = ["auto_prepare"]

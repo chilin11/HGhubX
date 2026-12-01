@@ -1,16 +1,37 @@
-import { useEffect, useState, type ReactNode } from "react";
+import React, { useEffect, useState, type ReactNode } from "react";
+import "../settings-redesign.css";
 import { api, APP_VERSION, hostOf, logLine, platform, type UpdateInfo } from "../api";
 import { useStore } from "../store";
 import { Modal, Toggle } from "../components/ui";
 import { copyPlaybackLog, initPlaybackLog, setPlaybackLog, tracePlayback, usePlaybackLog } from "../playbackDiagnostics";
 import { formatNetDiag, shortVerdict } from "../netDiagReport";
 import { copyText } from "../clipboard";
-import { IBack, IBoltF, IBroom, IChevR, IHeart, IInfo, ILink, ILockF, IMoon, IRefresh, ISettings, ISun, IVolMute } from "../icons";
+import { AutoWatermarkSetting } from "../watermark/autoPlayback";
+import { IBack, IBoltF, IBroom, IChevR, IGlobe, IHeart, IInfo, ILink, ILockF, IMoon, IPlayF, IRefresh, ISettings, ISparkF, ISun, IVolMute } from "../icons";
+import { IDLE_CHOICES, TABS, type Tab } from "../store";
+
+const TAB_LABEL: Record<Tab, string> = { home: "首页", search: "搜索", category: "分类", profile: "我的" };
+import { sourceName } from "../sources";
+import ReleaseNotes from "../components/ReleaseNotes";
 
 /* 独立设置页：线路 / 外观 / 播放 / 本地数据 / 清理缓存 / 网络诊断 / 关于
    入口：Windows 侧栏「设置」、Android「我的」右上角齿轮 */
 export default function Settings({ onBack, wide }: { onBack: () => void; wide: boolean }) {
-  const { theme, setTheme, favs, history, muteOnStartup, setMuteOnStartup, preferHevc, setPreferHevc, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity, toast } = useStore();
+  const { push, theme, setTheme, favs, history, muteOnStartup, setMuteOnStartup, swipeEp, setSwipeEp, preferHevc, setPreferHevc, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity, toast,
+    idleSecs, setIdleSecs, idleTransparency, setIdleTransparency, sources, sourceChecks, lineEpoch, startupTab, setStartupTab } = useStore();
+  const [feedback, setFeedback] = useState(false);
+  const [lastVerdict, setLastVerdict] = useState("");
+  /* 当前视频源以 Rust line_state().base 为准 */
+  const [curBase, setCurBase] = useState("");
+  const [lineErr, setLineErr] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    api.lineState().then((st) => { if (alive) { setCurBase(st.base); setLineErr(false); } }).catch(() => { if (alive) setLineErr(true); });
+    return () => { alive = false; };
+  }, [lineEpoch]);
+  const curEntry = sources.find((e) => e.url === curBase);
+  const curName = curEntry ? sourceName(curEntry) : hostOf(curBase);
+  const curCheck = curBase ? sourceChecks[curBase] : undefined;
   const [about, setAbout] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
@@ -59,13 +80,13 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
 
   const Section = ({ title, children }: { title: string; children: ReactNode }) => (
     <>
-      <div className="text-[10.5px] font-semibold text-dim tracking-wide px-1 mt-4 mb-1.5">{title}</div>
-      <div className="rounded-(--r-md) bg-s2 divide-y divide-s3">{children}</div>
+      <h2 className="settings-section-title">{title}</h2>
+      <div className="settings-section-card rounded-(--r-md) bg-s2 divide-y divide-s3">{children}</div>
     </>
   );
 
   return (
-    <div className="absolute inset-0 bg-bg flex flex-col">
+    <div className="settings-page absolute inset-0 bg-bg flex flex-col">
       <div className="shrink-0 relative overflow-hidden bg-s1" style={{ paddingTop: "var(--sat, 0px)" }}>
         <div className="absolute inset-0 pointer-events-none" style={{ background: "radial-gradient(90% 120% at 100% 0%, var(--p-pc) 0%, transparent 60%)", opacity: 0.32 }} />
         <div className="relative px-3 pt-2 pb-4">
@@ -76,7 +97,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
                 <span className="w-9 h-9 rounded-(--r-sm) bg-pc text-on-pc flex items-center justify-center"><ISettings size={20} strokeWidth={1.7} /></span>
                 <span className="text-[24px] font-bold tracking-wide text-on">设置</span>
               </div>
-              <div className="text-[11px] text-mut mt-1">外观 · 播放 · 本地数据 · 诊断</div>
+              <div className="text-[11px] text-mut mt-1">通用 · 播放 · 视频源 · 数据 · 关于</div>
             </div>
           </div>
         </div>
@@ -84,18 +105,15 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
 
       <div className="flex-1 scroll-y px-4 pt-1 pb-10">
         <div className={wide ? "max-w-[720px] mx-auto" : ""}>
-          <Section title="外观">
+          <Section title="通用">
             <div className="flex items-center gap-3 px-3.5 py-3">
               <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary">{theme === "dark" ? <IMoon size={16} /> : <ISun size={16} />}</span>
-              <div className="flex-1">
+              <div className="flex-1 min-w-0">
                 <div className="text-[12.5px] text-on">深色外观</div>
-                <div className="text-[10.5px] text-mut">跟随设计稿的 Fluent 深色</div>
+                <div className="text-[10.5px] text-mut">切换深色或浅色界面</div>
               </div>
               <Toggle on={theme === "dark"} onChange={(on) => setTheme(on ? "dark" : "light")} label="深色外观" />
             </div>
-          </Section>
-
-          <Section title="播放">
             <div className="flex items-center gap-3 px-3.5 py-3">
               <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IVolMute size={16} /></span>
               <div className="flex-1 min-w-0">
@@ -103,6 +121,36 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
                 <div className="text-[10.5px] text-mut">默认开启，每次启动均静音；关闭后记住上次静音状态。下次启动生效。</div>
               </div>
               <Toggle on={muteOnStartup} onChange={setMuteOnStartup} label="启动时静音" />
+            </div>
+            <div className="px-3.5 py-3">
+              <div className="flex items-center gap-3">
+                <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IGlobe size={15} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[12.5px] text-on">启动时打开的页面</div>
+                  <div className="text-[10.5px] text-mut">下次启动生效，不影响当前页面</div>
+                </div>
+              </div>
+              <div className="mt-2.5 flex bg-s3 rounded-(--r-ctl) p-1" role="radiogroup" aria-label="启动时打开的页面">
+                {TABS.map((t) => (
+                  <button key={t} type="button" role="radio" aria-checked={startupTab === t}
+                    onClick={() => { if (t !== startupTab) { setStartupTab(t); toast(`下次启动将打开「${TAB_LABEL[t]}」`, "ok"); } }}
+                    className={`flex-1 h-8 rounded-(--r-ctl) text-[12px] font-semibold pressable ${startupTab === t ? "" : "text-mut"}`}
+                    style={startupTab === t ? { background: "var(--p-sec)", color: "var(--p-primary)" } : undefined}>
+                    {TAB_LABEL[t]}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </Section>
+
+          <Section title="播放">
+            <div className="flex items-center gap-3 px-3.5 py-3">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IPlayF size={14} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[12.5px] text-on">上下划切集</div>
+                <div className="text-[10.5px] text-mut">开启后优先切换上一集或下一集；没有相邻集时切换视频。关闭后上下滑动切换视频。播放器中也可调整。</div>
+              </div>
+              <Toggle on={swipeEp} onChange={setSwipeEp} label="上下划切集" />
             </div>
             <div className="flex items-center gap-3 px-3.5 py-3">
               <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IBoltF size={16} /></span>
@@ -112,35 +160,60 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
               </div>
               <Toggle on={preferHevc} onChange={setPreferHevc} label="优先高清" />
             </div>
-          </Section>
-
-          <Section title="本地数据">
-            <div className="flex items-center gap-3 px-3.5 py-3">
-              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IHeart size={16} /></span>
-              <div className="flex-1">
-                <div className="text-[12.5px] text-on">本地喜欢</div>
-                <div className="text-[10.5px] text-mut">{favs.length} 部收藏 · {history.length} 条观看记录</div>
+            <div className="px-3.5 py-3">
+              <div className="flex items-center gap-3">
+                <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><ISparkF size={15} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[12.5px] text-on">闲置时自动隐藏控件</div>
+                  <div className="text-[10.5px] text-mut">播放时无操作先淡化、再隐藏，轻点画面恢复</div>
+                </div>
+              </div>
+              <div className="mt-2.5 flex bg-s3 rounded-(--r-ctl) p-1" role="radiogroup" aria-label="闲置时自动隐藏控件">
+                {IDLE_CHOICES.map((v) => (
+                  <button key={v} type="button" role="radio" aria-checked={idleSecs === v} onClick={() => setIdleSecs(v)}
+                    className={`flex-1 h-8 rounded-(--r-ctl) text-[12px] font-semibold pressable ${idleSecs === v ? "" : "text-mut"}`}
+                    style={idleSecs === v ? { background: "var(--p-sec)", color: "var(--p-primary)" } : undefined}>
+                    {v === 0 ? "关" : `${v} 秒`}
+                  </button>
+                ))}
               </div>
             </div>
-            <button onClick={() => setClearOpen(true)} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable">
-              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IBroom size={16} /></span>
-              <div className="flex-1">
-                <div className="text-[12.5px] text-on">清理缓存</div>
-                <div className="text-[10.5px] text-mut">封面 / 播放缓存与本地记录</div>
+            {idleSecs !== 0 && (
+              <div className="flex items-center gap-3 px-3.5 py-3">
+                <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IMoon size={15} /></span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[12.5px] text-on">淡化透明度</div>
+                  <input type="range" min={10} max={90} step={5} value={idleTransparency} aria-label="淡化透明度"
+                    onChange={(e) => setIdleTransparency(Number(e.target.value))}
+                    className="hg-range w-full mt-2" style={{ "--fill": `${((idleTransparency - 10) / 80) * 100}%` } as React.CSSProperties} />
+                </div>
+                <span className="w-10 text-right text-[12px] font-semibold text-on tabular-nums">{idleTransparency}%</span>
+              </div>
+            )}
+            <div className="flex items-center gap-3 px-3.5 py-3">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IInfo size={15} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[12.5px] text-on">播放手势</div>
+                <div className="text-[10.5px] text-mut">双击左/右 ±10 秒 · 双击中间暂停 · 长按倍速，左右调速，上滑锁定</div>
+              </div>
+            </div>
+          </Section>
+
+          <Section title="视频源与连接">
+            <button onClick={() => push({ kind: "sources" })} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable">
+              <span className="relative w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary">
+                <IGlobe size={16} />
+                <span aria-hidden="true" className={`absolute -right-0.5 -bottom-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-[var(--p-s2,#1b1f27)] ${curCheck ? (curCheck.ok ? "bg-mint" : "bg-danger") : "bg-dim"}`} />
+              </span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[12.5px] text-on">视频源</div>
+                <div className="text-[10.5px] text-mut truncate">
+                  {lineErr ? "读取视频源失败" : `当前：${curBase ? curName : "读取中…"} · 共 ${sources.length} 个`}
+                  {curCheck ? ` · ${curCheck.ok ? "可用" : "不可用"}` : " · 未检测"}
+                </div>
               </div>
               <IChevR size={15} className="text-mut" />
             </button>
-          </Section>
-
-          <Section title="网络">
-            <div className="flex items-center gap-3 px-3.5 py-3">
-              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IBoltF size={16} /></span>
-              <div className="flex-1 min-w-0">
-                <div className="text-[12.5px] text-on">播放源</div>
-                <div className="text-[10.5px] text-mut truncate">固定 huangguoai.com</div>
-              </div>
-              <span className="text-[10.5px] text-mint">已固定</span>
-            </div>
             <div className="flex items-center gap-3 px-3.5 py-3">
               <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><ILockF size={15} /></span>
               <div className="flex-1 min-w-0">
@@ -179,6 +252,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
                   proxy: Object.values(env).some(Boolean), strict: strictSecurity,
                 });
                 const report = formatNetDiag(diag);
+                setLastVerdict(shortVerdict(diag));
                 try {
                   await copyText(report);
                   toast(`诊断已复制 · ${shortVerdict(diag)}`, "ok");
@@ -202,7 +276,25 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
             </button>
           </Section>
 
-          <Section title="播放诊断">
+          <Section title="数据与存储">
+            <div className="flex items-center gap-3 px-3.5 py-3">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IHeart size={16} /></span>
+              <div className="flex-1">
+                <div className="text-[12.5px] text-on">本地喜欢</div>
+                <div className="text-[10.5px] text-mut">{favs.length} 部收藏 · {history.length} 条观看记录</div>
+              </div>
+            </div>
+            <button onClick={() => setClearOpen(true)} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IBroom size={16} /></span>
+              <div className="flex-1">
+                <div className="text-[12.5px] text-on">清理缓存</div>
+                <div className="text-[10.5px] text-mut">清除封面与播放列表缓存，保留收藏和观看记录</div>
+              </div>
+              <IChevR size={15} className="text-mut" />
+            </button>
+          </Section>
+
+          <Section title="诊断">
             <div className="flex items-center gap-3 px-3.5 py-3">
               <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IInfo size={16} /></span>
               <div className="flex-1 min-w-0">
@@ -228,12 +320,32 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
             </button>
           </Section>
 
-          <Section title="其他">
+          <Section title="实验功能">
+            <AutoWatermarkSetting />
+            <button onClick={() => push({ kind: "owned" })} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IPlayF size={14} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[12.5px] text-on">本地视频（自有素材）</div>
+                <div className="text-[10.5px] text-mut">本地授权素材的手动处理与原生实验入口；正常播放自动接口须另行确认权利</div>
+              </div>
+              <IChevR size={15} className="text-mut" />
+            </button>
+          </Section>
+
+          <Section title="关于与反馈">
             <button onClick={checkUpdate} disabled={checking} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable disabled:opacity-60">
               <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IRefresh size={16} /></span>
               <div className="flex-1">
                 <div className="text-[12.5px] text-on">检查更新</div>
                 <div className="text-[10.5px] text-mut">{checking ? "检查中…" : `当前 v${APP_VERSION} · 对比 GitHub Release`}</div>
+              </div>
+              <IChevR size={15} className="text-mut" />
+            </button>
+            <button onClick={() => setFeedback(true)} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><ILink size={16} /></span>
+              <div className="flex-1">
+                <div className="text-[12.5px] text-on">问题反馈</div>
+                <div className="text-[10.5px] text-mut">复制诊断信息 · 打开 GitHub Issues</div>
               </div>
               <IChevR size={15} className="text-mut" />
             </button>
@@ -303,6 +415,11 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
               <span className="text-[12px] text-on/85">huangguoai.com</span>
               <span className="ml-auto text-[10.5px] text-primary">复制</span>
             </button>
+            <button onClick={() => { setAbout(false); setFeedback(true); }} className="w-full flex items-center gap-2 py-2.5 text-left pressable">
+              <ILink size={15} className="text-mut" />
+              <span className="text-[12px] text-on/85">问题反馈</span>
+              <span className="ml-auto text-[10.5px] text-primary">打开</span>
+            </button>
             <div className="flex items-center gap-2 py-2.5">
               <IInfo size={15} className="text-mut" />
               <span className="text-[12px] text-on/85">PolyForm Noncommercial 1.0.0</span>
@@ -311,6 +428,31 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
           </div>
 
           <button onClick={() => setAbout(false)} className="mt-4 w-full h-9 rounded-(--r-ctl) bg-s3 text-[12.5px] text-on pressable">知道了</button>
+        </div>
+      </Modal>
+
+      <Modal open={feedback} onClose={() => setFeedback(false)} width={360}>
+        <div className="p-5">
+          <div className="text-[14.5px] font-bold text-on">问题反馈</div>
+          <p className="text-[12px] text-mut leading-relaxed mt-2">
+            先复制诊断信息（版本、平台、最近一次网络诊断结论，不含账号与地址），再到 GitHub Issues 描述问题并粘贴。
+          </p>
+          <div className="flex flex-col gap-2 mt-4">
+            <button onClick={() => {
+              const info = [
+                `HGhubX v${APP_VERSION}`,
+                `平台：${platform}`,
+                `视频源：${curBase ? hostOf(curBase) : "未知"}${curCheck ? `（最近检测${curCheck.ok ? "可用" : `不可用${curCheck.status ? ` HTTP ${curCheck.status}` : ""}`}）` : ""}`,
+                `网络诊断：${lastVerdict || "本次未运行（设置 → 网络诊断）"}`,
+              ].join("\n");
+              copyText(info).then(() => toast("诊断信息已复制", "ok")).catch(() => toast("复制失败", "info"));
+            }} className="h-10 rounded-(--r-ctl) bg-s3 text-[12.5px] text-on pressable">复制诊断信息</button>
+            <button onClick={() => {
+              const url = "https://github.com/zxsos/HGhubX/issues";
+              api.openUrl(url).catch(() => copyText(url).then(() => toast("Issues 地址已复制", "ok")).catch(() => toast("打开失败", "info")));
+            }} className="h-10 rounded-(--r-ctl) bg-primary text-[12.5px] font-semibold text-on-primary pressable">打开 GitHub Issues</button>
+            <button onClick={() => setFeedback(false)} className="h-9 rounded-(--r-ctl) text-[12px] text-mut pressable">关闭</button>
+          </div>
         </div>
       </Modal>
 
@@ -343,7 +485,9 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
             {update?.published_at ? ` · ${update.published_at.slice(0, 10)}` : ""}
           </p>
           {!!update?.notes && (
-            <div className="mt-3 max-h-[180px] scroll-y rounded-(--r-sm) bg-s2 p-3 text-[11px] text-mut whitespace-pre-wrap leading-relaxed">{update.notes}</div>
+            <div className="mt-3 scroll-y rounded-(--r-sm) bg-s2 p-3" style={{ maxHeight: "50vh" }}>
+              <ReleaseNotes text={update.notes} />
+            </div>
           )}
           <div className="flex gap-2 mt-4">
             <button onClick={() => setUpdate(null)} disabled={!!updating}

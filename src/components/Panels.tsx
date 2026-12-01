@@ -8,10 +8,13 @@ import { Avatar, Empty } from "./ui";
 import { IClose, IHeart, ISendF } from "../icons";
 
 /* ================= 选集 ================= */
-export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bare = false }: {
+export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bare = false, status = "ok", onRetry }: {
   videoId: number; episodes: Episode[]; current: number; onPick: (ep: number) => void; onClose: () => void;
   /** 嵌在双栏抽屉里时，隐藏自带的标题栏与底注 */
   bare?: boolean;
+  /** 详情（选集）请求状态：加载中 / 失败可重试 / 已返回 */
+  status?: "loading" | "error" | "ok";
+  onRetry?: () => void;
 }) {
   const [asc, setAsc] = useState(true);
   const list = asc ? episodes : [...episodes].reverse();
@@ -41,7 +44,13 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bar
             </button>
           ))}
         </div>
-        {!episodes.length && <div className="text-center text-[11.5px] text-dim py-8">暂无剧集</div>}
+        {!episodes.length && status === "loading" && <div className="text-center text-[11.5px] text-dim py-8">选集加载中…</div>}
+        {!episodes.length && status === "error" && (
+          <div className="text-center text-[11.5px] text-dim py-8">
+            选集加载失败 · <button type="button" onClick={onRetry} className="text-primary pressable">重试</button>
+          </div>
+        )}
+        {!episodes.length && status === "ok" && <div className="text-center text-[11.5px] text-dim py-8">暂无选集</div>}
       </div>
       {!bare && <div className="shrink-0 px-4 py-2.5 text-[10.5px] text-dim bg-s2/60">剧集 ID {videoId} · 点选即切换播放</div>}
     </div>

@@ -43,12 +43,13 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
     try {
       if (key === "posts") {
         const result = await api.postCategory("remen-chigua", 1, 8, "latest");
-        if (mounted.current) setPosts(result?.items || []);
+        // 旧视频源的结果不写入（切源后会在新源上重拉）
+        if (mounted.current && requestEpoch === lineEpochRef.current) setPosts(result?.items || []);
       } else {
         const result = key === "original"
           ? await api.originalVideos("all", 1, 8, "new")
           : await api.category(key, 1, 8, "latest");
-        if (mounted.current) setRows(m => ({ ...m, [key]: result?.items || [] }));
+        if (mounted.current && requestEpoch === lineEpochRef.current) setRows(m => ({ ...m, [key]: result?.items || [] }));
       }
     } catch (error) {
       const stale = requestEpoch !== lineEpochRef.current;
@@ -71,10 +72,17 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
     void loadPreview("posts");
   }, [active, loadPreview]);
 
-  /* 线路切换后：已打开过的分类里，加载失败的栏目在新线路上重试一次 */
+  /* 切换视频源后：清空旧源的预览，已打开过分类就在新源上全部重新加载 */
   useEffect(() => {
-    if (!lineEpoch || !started.current) return;
-    Object.entries(errorsRef.current).forEach(([key, msg]) => { if (msg) void loadPreview(key); });
+    if (!lineEpoch) return;
+    setRows({});
+    setPosts([]);
+    setErrors({});
+    if (!started.current) return;
+    [...CHANNELS.map(c => c.cate), "posts"].forEach(key => {
+      if (pending.current.has(key)) retryKeys.current.add(key);
+      else void loadPreview(key);
+    });
   }, [lineEpoch, loadPreview]);
 
   return (
@@ -143,6 +151,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
                 {list.map((v) => (
                   <RowCard key={v.id} v={v} onOpen={() => push({ kind: "feed", videoIds: list.map((x) => x.id), index: list.findIndex((x) => x.id === v.id), title: c.name })} />
                 ))}
+                {list.length > 0 && <MoreCard onOpen={() => push({ kind: "channel", cate: c.cate, name: c.name })} />}
                 {!list.length && <PreviewStatus name={c.name} loading={loading[c.cate] !== false} error={errors[c.cate]} onRetry={() => void loadPreview(c.cate)} />}
               </div>
             </section>
@@ -176,6 +185,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
                 <div className="mt-1.5 text-[11.5px] font-medium text-on clamp-1 leading-tight">{post.title}</div>
               </button>
             ))}
+            {posts.length > 0 && <MoreCard onOpen={() => push({ kind: "posts" })} />}
             {!posts.length && <PreviewStatus name="吃瓜" loading={loading.posts !== false} error={errors.posts} onRetry={() => void loadPreview("posts")} />}
           </div>
         </section>
@@ -184,6 +194,19 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
       </div>
       {wide && <div />}
     </div>
+  );
+}
+
+/* 行尾「更多」：与 RowCard 同尺寸，点按与行标题「全部」相同 */
+function MoreCard({ onOpen }: { onOpen: () => void }) {
+  return (
+    <button onClick={onOpen} aria-label="查看全部" className="w-[104px] shrink-0 text-left snap-start pressable">
+      <div className="relative w-full rounded-(--r-sm) overflow-hidden bg-s2 elev-1" style={{ paddingTop: "133%" }}>
+        <span className="absolute inset-0 flex items-center justify-center gap-0.5 text-[12px] font-semibold text-mut">
+          查看全部<IChevR size={14} />
+        </span>
+      </div>
+    </button>
   );
 }
 

@@ -2,12 +2,15 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore, type Page, type Tab } from "./store";
 import { isMobile, selfTest } from "./api";
 import { addPluginListener, invoke } from "@tauri-apps/api/core";
-import { runBack } from "./back";
+import { runBack, runBackGuard } from "./back";
+import { useHomePhase } from "./idlePhase";
+import Sources from "./pages/Sources";
 import Home from "./pages/Home";
 import Search, { RankPage } from "./pages/Search";
 import Category, { ChannelPage } from "./pages/Category";
 import Profile from "./pages/Profile";
 import SettingsPage from "./pages/Settings";
+import OwnedPlay from "./pages/OwnedPlay";
 import Feed from "./components/Feed";
 import { PostsPage, PostDetail } from "./pages/Posts";
 import { TopicsPage, TopicPage, TagsPage, TagPage } from "./pages/Discover";
@@ -18,16 +21,20 @@ import { DesktopRail, DesktopTitleBar } from "./components/DesktopChrome";
 import ResizeHandles from "./components/ResizeHandles";
 import { tracePlayback } from "./playbackDiagnostics";
 import { IGrid, IGridF, IHome, IHomeF, ISearch, IUser, IUserF, Logo } from "./icons";
+import "./navigation-redesign.css";
 
 /* ============ 底部标签栏（移动端）—— iOS 26 液态玻璃悬浮胶囊 ============ */
-/* 设计对齐 liuran001/WeChat-LiquidGlass（iOS 26 风格）：
+/* 设计对齐 liuran001/WeChat-LiquidGlass（iOS 26 风格）与可访问性规范：
    - 不贴边的悬浮胶囊玻璃条，内容透出真实折射感（backdrop blur + 高光内描边）
-   - 选中项是一枚「液滴」玻璃胶囊，用弹簧物理滑动跟随（无 JS 逐帧驱动，
-     用 CSS transition + cubic-bezier 近似 WeChat-LiquidGlass 的 DampedDragAnimation）
-   - 按压时液滴放大（对齐其 press scale 1.1x），图标带充色 */
+   - 外层导航容器穿透手势（pointer-events: none），底栏胶囊恢复触控（pointer-events: auto），完全不妨碍视频上下滑动
+   - 选中项是一枚「液滴」玻璃胶囊，用弹簧物理滑动跟随（精确等分槽位中心对齐）
+   - 标签字号提升至 11px 并增加深色微投影与浅色高对比度，按压反馈柔和，聚焦环清晰可见 */
 function TabBar() {
-  const { tab, setTab, theme, platform } = useStore();
+  const { tab, setTab, theme, platform, idleTransparency } = useStore();
   const android = platform === "android";
+  /* 首页底栏与首页播放控件同一闲置阶段、同一透明度；其他 Tab 恒为可见 */
+  const homePhase = useHomePhase();
+  const idlePhase = tab === "home" ? homePhase : "visible";
   const items: { k: Tab; label: string; On: (p: { size?: number; className?: string; style?: React.CSSProperties; strokeWidth?: number }) => React.JSX.Element; Off: (p: { size?: number; className?: string; style?: React.CSSProperties; strokeWidth?: number }) => React.JSX.Element }[] = [
     { k: "home", label: "首页", On: IHomeF, Off: IHome },
     { k: "search", label: "搜索", On: ISearch, Off: ISearch },
@@ -42,29 +49,16 @@ function TabBar() {
   return (
     <nav className="hg-tabbar absolute inset-x-0 bottom-0 z-30 flex justify-center"
       style={{ paddingBottom: android ? "var(--sab, 0px)" : "calc(var(--sab, 0px) * 0.55)" }} aria-label="主导航">
-      <div className="hg-glass relative" style={{
+      <div data-idle={idlePhase} className={`hg-glass pb-idle-chrome relative ${light ? "hg-tabbar-glass-light" : "hg-tabbar-glass-dark"}`} style={{
         width: "min(92vw, 420px)",
         height: 56,
         borderRadius: 28,
-        background: light ? "rgba(250, 250, 250, .62)" : "rgba(22, 22, 24, .55)",
-        boxShadow: light
-          ? "0 8px 32px rgba(0,0,0,.12), 0 1px 0 rgba(255,255,255,.85) inset, 0 0 0 .5px rgba(0,0,0,.06)"
-          : "0 8px 32px rgba(0,0,0,.38), 0 1px 0 rgba(255,255,255,.16) inset, 0 0 0 .5px rgba(255,255,255,.10)",
-        backdropFilter: "blur(24px) saturate(180%)",
-        WebkitBackdropFilter: "blur(24px) saturate(180%)",
-      }}>
+        "--pb-fade-opacity": String(Math.max(0.1, 1 - idleTransparency / 100)),
+      } as React.CSSProperties}>
         {/* 液滴：跟随选中项的玻璃胶囊 */}
-        <div className="hg-drop absolute top-[4px] bottom-[4px] w-[56px]" style={{
+        <div className={`hg-drop absolute top-[4px] bottom-[4px] w-[56px] ${light ? "hg-drop-light" : "hg-drop-dark"}`} style={{
           left: dropLeft,
           transform: "translateX(-50%)",
-          borderRadius: 24,
-          transition: "left 480ms cubic-bezier(.32,1.35,.45,1)",
-          background: light ? "rgba(255,255,255,.92)" : "rgba(255,255,255,.14)",
-          boxShadow: light
-            ? "0 2px 10px rgba(0,0,0,.10), 0 0 0 .5px rgba(0,0,0,.05)"
-            : "0 1px 8px rgba(255,255,255,.08) inset, 0 0 0 .5px rgba(255,255,255,.22)",
-          backdropFilter: "blur(10px) brightness(1.12)",
-          WebkitBackdropFilter: "blur(10px) brightness(1.12)",
         }} />
         <div className="relative h-full grid grid-cols-4">
           {items.map(({ k, label, On, Off }) => {
@@ -72,18 +66,15 @@ function TabBar() {
             const Icon = on ? On : Off;
             return (
               <button key={k} onClick={() => setTab(k)}
-                className="relative flex flex-col items-center justify-center gap-[2px] pressable"
+                className="hg-tabbar-btn pressable"
+                aria-label={label}
                 aria-current={on ? "page" : undefined}>
-                <Icon size={21} style={{
-                  color: on ? "var(--p-primary)" : (light ? "rgba(0,0,0,.42)" : "rgba(255,255,255,.62)"),
-                  transition: "color 200ms, transform 320ms cubic-bezier(.32,1.35,.45,1)",
-                  transform: on ? "scale(1.08) translateY(-1px)" : "scale(1)",
-                }} />
-                <span className="text-[9.5px] leading-none" style={{
-                  fontWeight: on ? 700 : 500,
-                  color: on ? "var(--p-primary)" : (light ? "rgba(0,0,0,.42)" : "rgba(255,255,255,.62)"),
-                  transition: "color 200ms",
-                }}>{label}</span>
+                <span className="hg-tabbar-icon">
+                  <Icon size={21} style={{
+                    color: on ? "var(--p-primary)" : (light ? "rgba(45,42,38,.68)" : "rgba(255,255,255,.74)"),
+                  }} />
+                </span>
+                <span className={`hg-tabbar-label ${light ? "hg-tabbar-text-light" : "hg-tabbar-text-dark"}`}>{label}</span>
               </button>
             );
           })}
@@ -115,6 +106,8 @@ function StackPage({ page, onBack, wide, top, bottomInset }: {
   if (page.kind === "tag") return <TagPage tag={page.tag} name={page.name} onBack={onBack} wide={wide} />;
   if (page.kind === "following") return <FollowingPage onBack={onBack} wide={wide} />;
   if (page.kind === "user") return <UserPage id={page.id} name={page.name} onBack={onBack} wide={wide} />;
+  if (page.kind === "owned") return <OwnedPlay onBack={onBack} active={top} />;
+  if (page.kind === "sources") return <Sources onBack={onBack} wide={wide} />;
   return null;
 }
 
@@ -301,15 +294,29 @@ export default function App() {
      不注册这个监听，Tauri 会直接 webView.goBack() 或退出，表现就是「任意页面返回都回桌面」。 */
   const backRef = useRef<() => void>(() => {});
   backRef.current = () => {
-    if (fs) { setFs(false); return; }                        // 沉浸全屏
+    if (runBackGuard()) return;                              // 播放控件锁定 / 播放器内的沉浸全屏
+    if (fs) { setFs(false); return; }                        // 沉浸全屏（兜底）
     if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
-    if (runBack()) return;                                  // 播放器的选集/评论/图文面板
+    if (runBack()) return;                                  // 面板 / Sheet / Modal（按打开顺序逐层关闭）
     if (loginOpen) { setLoginOpen(false); return; }
     if (stack.length) { pop(); return; }
     if (tab !== "home") { setTab("home"); return; }
     invoke("plugin:app|exit", { code: 0 }).catch(() => {});
   };
 
+  /* Activity 被系统重建（深色切换、分屏、不保留活动）后，旧监听可能挂在旧插件实例上，
+     返回会直接退到桌面：应用重新可见时重新注册一次。 */
+  const [backGen, setBackGen] = useState(0);
+  useEffect(() => {
+    if (platform !== "android") return undefined;
+    const again = () => { if (document.visibilityState === "visible") setBackGen((n) => n + 1); };
+    document.addEventListener("visibilitychange", again);
+    window.addEventListener("pageshow", again);
+    return () => {
+      document.removeEventListener("visibilitychange", again);
+      window.removeEventListener("pageshow", again);
+    };
+  }, [platform]);
   useEffect(() => {
     if (platform !== "android") return undefined;
     let disposed = false;
@@ -321,7 +328,7 @@ export default function App() {
       disposed = true;
       handle?.unregister().catch(() => {});
     };
-  }, [platform]);
+  }, [platform, backGen]);
 
   useEffect(() => {
     const prevent = (e: Event) => e.preventDefault();
