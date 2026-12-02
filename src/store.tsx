@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api, platform as envPlatform } from "./api";
 import { isStrictSecurity, setStrictSecurity as setHtmlStrictSecurity } from "./html";
+import { HG_CATEGORIES, ProtocolProvider, fetchProtocol, type ProtocolInfo } from "./protocol";
 import { normalizeChecks, normalizeSources, type SourceCheck, type SourceEntry } from "./sources";
 import type { User } from "./types";
 
@@ -12,7 +13,7 @@ export type Tab = "home" | "search" | "category" | "profile";
 export type FeedContext = {
   kind: "feed";
   key: string;
-  videoIds: number[];
+  videoIds: string[];
   index: number;
   title: string;
   source: string;
@@ -41,7 +42,7 @@ export type Page =
   | { kind: "sources"; key: string };
 
 export type PageInput =
-  | { kind: "feed"; videoIds: number[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number }
+  | { kind: "feed"; videoIds: string[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number }
   | { kind: "channel"; cate: string; name: string }
   | { kind: "ranks" }
   | { kind: "settings" }
@@ -65,11 +66,11 @@ export type Toast = {
 };
 
 /** 观看记录：看到第几集、第几秒（`dur` 用来判断是否已看完） */
-export type WatchProgress = { id: number; ep: number; t: number; dur: number; at: number };
+export type WatchProgress = { id: string; ep: number; t: number; dur: number; at: number };
 
 type Persist = {
-  likes: number[];
-  favs: number[];
+  likes: string[];
+  favs: string[];
   history: WatchProgress[];
   follows: number[];
   muted: boolean;
@@ -109,21 +110,31 @@ const DEFAULTS: Persist = {
   idleSecs: 3, idleTransparency: 60, sources: [], sourceChecks: {}, startupTab: "home",
 };
 
-/** 旧版本 history 是 number[]，读出来时升级成带进度的结构 */
+/** 旧版本 history 是 number[]，读出来时升级成带进度的结构。
+ *  id 统一转字符串：黄果 AI 是数字，thePorny 是字符串，两套记录要能共存。 */
 function normalizeHistory(raw: unknown): WatchProgress[] {
   if (!Array.isArray(raw)) return [];
   const out: WatchProgress[] = [];
   raw.forEach((item, i) => {
-    if (typeof item === "number") {
-      out.push({ id: item, ep: 1, t: 0, dur: 0, at: Date.now() - i });
+    if (typeof item === "number" || typeof item === "string") {
+      out.push({ id: String(item), ep: 1, t: 0, dur: 0, at: Date.now() - i });
       return;
     }
     const h = item as Partial<WatchProgress> | null;
-    if (h && typeof h.id === "number") {
-      out.push({ id: h.id, ep: Number(h.ep) || 1, t: Number(h.t) || 0, dur: Number(h.dur) || 0, at: Number(h.at) || Date.now() - i });
+    if (h && (typeof h.id === "number" || typeof h.id === "string") && String(h.id)) {
+      out.push({ id: String(h.id), ep: Number(h.ep) || 1, t: Number(h.t) || 0, dur: Number(h.dur) || 0, at: Number(h.at) || Date.now() - i });
     }
   });
   return out;
+}
+
+/** likes / favs 历史里可能存着数字 id，读出来统一成字符串。 */
+function normalizeIdList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((x) => typeof x === "number" || typeof x === "string")
+    .map((x) => String(x))
+    .filter((x) => x.length > 0);
 }
 
 function loadPersist(): Persist {
@@ -144,7 +155,8 @@ function loadPersist(): Persist {
     } catch { /* ignore */ }
     const idleSecs = (IDLE_CHOICES as number[]).includes(Number(p.idleSecs)) ? (Number(p.idleSecs) as IdleSecs) : 3;
     return {
-      ...p, swipeEp, muteOnStartup, muted: muteOnStartup || p.muted === true, history: normalizeHistory(p.history),
+      ...p, swipeEp, muteOnStartup, muted: muteOnStartup || p.muted === true,
+      likes: normalizeIdList(p.likes), favs: normalizeIdList(p.favs), history: normalizeHistory(p.history),
       idleSecs, idleTransparency: clampTransparency(p.idleTransparency),
       sources: normalizeSources(p.sources), sourceChecks: normalizeChecks(p.sourceChecks),
       startupTab: validTab(p.startupTab),
@@ -175,12 +187,12 @@ type Store = {
   user: User | null; setUser: (u: User | null) => void;
   loginOpen: boolean; setLoginOpen: (b: boolean) => void;
   logout: () => Promise<void>;
-  likes: number[]; favs: number[]; history: WatchProgress[]; follows: number[];
-  isLiked: (id: number) => boolean; isFav: (id: number) => boolean;
-  toggleLikeLocal: (id: number) => boolean;
-  toggleFavLocal: (id: number) => boolean;
+  likes: string[]; favs: string[]; history: WatchProgress[]; follows: number[];
+  isLiked: (id: string) => boolean; isFav: (id: string) => boolean;
+  toggleLikeLocal: (id: string) => boolean;
+  toggleFavLocal: (id: string) => boolean;
   /** 记一条观看记录；`ep/t/dur` 省略时保留原进度，`ep` 变了就把进度归零 */
-  addHistory: (id: number, ep?: number, t?: number, dur?: number) => void;
+  addHistory: (id: string, ep?: number, t?: number, dur?: number) => void;
   clearHistory: () => void;
   toggleFollowLocal: (uid: number) => boolean;
   theater: boolean; setTheater: (v: boolean | ((p: boolean) => boolean)) => void;
@@ -320,7 +332,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
   const pop = useCallback(() => setStack((s) => s.slice(0, -1)), []);
 
-  const toggleLikeLocal = useCallback((id: number) => {
+  const toggleLikeLocal = useCallback((id: string) => {
     let on = false;
     setP((s) => {
       on = !s.likes.includes(id);
@@ -328,7 +340,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
     return on;
   }, []);
-  const toggleFavLocal = useCallback((id: number) => {
+  const toggleFavLocal = useCallback((id: string) => {
     let on = false;
     setP((s) => {
       on = !s.favs.includes(id);
@@ -344,7 +356,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
     return on;
   }, []);
-  const addHistory = useCallback((id: number, ep?: number, t?: number, dur?: number) => {
+  const addHistory = useCallback((id: string, ep?: number, t?: number, dur?: number) => {
     if (!id) return;
     setP((s) => {
       const prev = s.history.find((x) => x.id === id);
@@ -443,5 +455,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     toasts, toast, lineEpoch, theater, setTheater, fs, setFs, clean, setClean,
     setIdleSecs, setIdleTransparency, setSources, setSourceChecks, setStartupTab]);
 
-  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+  /* 站点协议在这里读**一次**并下发 Context。
+     播放器/列表是热路径，若各自 useProtocol() 会多出一次状态更新，
+     足以让拿到首片后的 hls 实例被重建（表现为分片无限重试、stall 用例超时）。
+     注意不能用 useProtocol()：它依赖 useStore()，在 AppProvider 内部会拿到 null。 */
+  const [protocolValue, setProtocolValue] = useState<ProtocolInfo>(() => ({
+    protocol: "hg", base: "", categories: HG_CATEGORIES, ready: false,
+  }));
+  useEffect(() => {
+    let alive = true;
+    void fetchProtocol().then((next) => {
+      if (!alive) return;
+      setProtocolValue((prev) =>
+        prev.protocol === next.protocol && prev.base === next.base && prev.ready === next.ready ? prev : next,
+      );
+    });
+    return () => { alive = false; };
+  }, [lineEpoch]);
+
+  return (
+    <Ctx.Provider value={value}>
+      <ProtocolProvider value={protocolValue}>{children}</ProtocolProvider>
+    </Ctx.Provider>
+  );
 }

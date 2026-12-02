@@ -6,7 +6,7 @@ import { SwitchConfirm, useCurrentSource, useSourceSwitch } from "../sourceSwitc
 import { Empty, Modal, Sheet, Toggle } from "../components/ui";
 import { IBack, ICheck, IGlobe } from "../icons";
 import {
-  GROUP_MAX, NOTE_MAX, ago, groupSources, sourceId, sourceName, validateSourceUrl,
+  GROUP_MAX, NOTE_MAX, ago, groupSources, protocolLabelOf, protocolOf, sourceId, sourceName, validateSourceUrl,
   type SourceCheck, type SourceEntry,
 } from "../sources";
 
@@ -44,7 +44,12 @@ export default function Sources({ onBack, wide }: { onBack: () => void; wide: bo
   const [editing, setEditing] = useState<SourceEntry | "new" | null>(null);
   const [, setTick] = useState(0);
   const alive = useRef(true);
-  useEffect(() => () => { alive.current = false; }, []);
+  /* 挂载时置回 true：StrictMode/重挂载会先 cleanup 再跑 effect，
+     只写 return 里的置 false 会让它永久为 false，异步回调整体失效。 */
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
   /* 相对时间每分钟刷新一次 */
   useEffect(() => { const t = window.setInterval(() => setTick((n) => n + 1), 60_000); return () => window.clearInterval(t); }, []);
 
@@ -112,6 +117,7 @@ export default function Sources({ onBack, wide }: { onBack: () => void; wide: bo
           className="flex-1 min-w-0 text-left pressable disabled:opacity-60" aria-label={isCur ? `${sourceName(e)}，使用中` : `切换到 ${sourceName(e)}`}>
           <div className="flex items-center gap-1.5 text-[12.5px] text-on">
             <span className="truncate">{sourceName(e)}</span>
+            <span className="shrink-0 px-1.5 py-px rounded bg-s4 text-[9.5px] text-on/60">{protocolLabelOf(e.url)}</span>
             {isCur && <><ICheck size={13} className="text-mint shrink-0" /><span className="text-[10px] text-mint shrink-0">使用中</span></>}
           </div>
           <div className="text-[10.5px] text-mut truncate mt-0.5">
@@ -350,7 +356,19 @@ function SourceEditor({ editing, sources, onClose, onSave }: {
             )}
           </div>
         )}
-        <div className="text-[10.5px] text-dim mt-1">自定义地址不会携带登录凭据，仅添加你信任的地址。</div>
+        <div className="text-[10.5px] text-dim mt-1">
+          自定义地址不会携带登录凭据，仅添加你信任的地址。
+        </div>
+        {check.ok && (
+          <div className="text-[10.5px] text-mut mt-1.5 flex items-center gap-1.5">
+            <span className="shrink-0 px-1.5 py-px rounded bg-s4 text-[9.5px] text-on/60">{protocolLabelOf(check.url)}</span>
+            <span>
+              {protocolOf(check.url) === "theporny"
+                ? "单片视频源（thePorny 同模板），无选集、无评论、无榜单"
+                : "短剧源（黄果 AI 同后台），支持选集与登录"}
+            </span>
+          </div>
+        )}
 
         <label className="flex items-center justify-between text-[11px] text-mut mt-4 mb-1">
           <span>备注（选填）</span><span className={`tabular-nums ${noteLen > NOTE_MAX ? "text-danger" : ""}`}>{noteLen}/{NOTE_MAX}</span>

@@ -25,7 +25,12 @@ export function useCurrentSource() {
   const [base, setBase] = useState<string | null>(null);
   const [error, setError] = useState("");
   const alive = useRef(true);
-  useEffect(() => () => { alive.current = false; }, []);
+  /* 挂载时置回 true：StrictMode/重挂载会先 cleanup 再跑 effect，
+     只写 return 里的置 false 会让它永久为 false，异步回调整体失效。 */
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
   const refresh = useCallback(() => {
     setError("");
     api.lineState()

@@ -79,7 +79,7 @@ export function RowCard({ v, onOpen }: { v: VideoCard; onOpen: () => void }) {
 
 /* ——— 排行榜条目 ——— */
 export function RankRow({ item, onOpen, metricMax }: {
-  item: { rank: number; video_id: number; title: string; cover: string; tags: string[]; score: number; metric_value: number; metric_label: string };
+  item: { rank: number; video_id: string; title: string; cover: string; tags: string[]; score: number; metric_value: number; metric_label: string };
   onOpen: () => void; metricMax: number;
 }) {
   const i = item.rank - 1;

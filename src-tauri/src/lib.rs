@@ -13,6 +13,7 @@ mod net;
 mod network_policy;
 mod playback_log;
 mod session;
+mod tp;
 
 use api::Api;
 use tauri::Manager;
@@ -216,6 +217,7 @@ pub fn run() {
             api::api_post_comments,
             api::api_post_categories,
             api::api_post_category,
+            api::api_protocol,
             api::api_related,
             api::api_following,
             api::api_user,

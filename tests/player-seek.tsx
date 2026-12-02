@@ -61,9 +61,9 @@ document.addEventListener("seeking", (e) => {
 }, true);
 window.addEventListener("error", (e) => fixture.errors.push(e.message));
 api.boot = async () => ({ user: null, logged_in: false, base: "https://fixture.invalid", strict_security: true });
-api.play = async () => ({ id: 991, ep_num: 1, title: "Seek fixture", duration: 90, video_url: "https://media.fixture.invalid/list.m3u8" });
+api.play = async () => ({ id: "991", ep_num: 1, title: "Seek fixture", duration: 90, video_url: "https://media.fixture.invalid/list.m3u8" });
 api.video = async () => ({
-  id: 991, title: "Seek fixture", description: "", cover: "", tags: [], score: 0,
+  id: "991", title: "Seek fixture", description: "", cover: "", tags: [], score: 0,
   episode_count: 1, total_episodes: 1,
   episodes: [{ ep_num: 1, title: "one", duration: 90, status: 1 }],
   counts: { like: 0, collect: 0, comment: 0, hot: 0 },
@@ -76,8 +76,8 @@ function Fixture() {
   return <AppProvider>
     <div style={{ position: "relative", width: 900, height: 540 }}>
       {legacyTest
-        ? <Player src="https://media.fixture.invalid/list.m3u8" autoPlay active={active} className="w-full h-full" diagnosticContext={{ video_id: 991, active }} />
-        : <Feed videoIds={[991]} mode="home" active={active} bottomInset={0} />}
+        ? <Player src="https://media.fixture.invalid/list.m3u8" autoPlay active={active} className="w-full h-full" diagnosticContext={{ video_id: "991", active }} />
+        : <Feed videoIds={["991"]} mode="home" active={active} bottomInset={0} />}
     </div>
     <button onClick={() => setActive((v) => !v)}>切换播放页激活状态</button>
     {diagnosticTest && <button onClick={() => setSettings(v => !v)}>诊断设置</button>}

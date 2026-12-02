@@ -4,6 +4,7 @@ import type { Post, VideoCard } from "../types";
 import { Masonry } from "./cards";
 import { Empty, Img } from "./ui";
 import { IBack, IClose, IFireF, ISearch } from "../icons";
+import { TP_SEARCH_CATES, TP_SORTS, useProtocolValue } from "../protocol";
 
 /** 栏目内就地搜索：不跳转全局搜索页，在当前栏目内直接搜索并就地展示结果。
  *  kind="post" 走 type=post（帖子，默认称谓吃瓜帖），kind="video" 走 type=video（短剧）。 */
@@ -18,6 +19,12 @@ export function InplaceSearch({ kind, postLabel = "吃瓜帖", scope, onOpenVide
   onClose: () => void;
   wide?: boolean;
 }) {
+  /* thePorny 的排序/筛分类只有搜索页支持（站点分类页没有任何排序控件），
+     所以在就地搜索里给这两个维度；黄果 AI 的搜索接口没有这两个参数，不显示。 */
+  const isTp = useProtocolValue().protocol === "theporny";
+  const showFilters = isTp && kind === "video" && scope !== "original";
+  const [sort, setSort] = useState<string>("time");
+  const [cate, setCate] = useState<string>("all");
   const [q, setQ] = useState("");
   const [submitted, setSubmitted] = useState("");
   const [items, setItems] = useState<VideoCard[]>([]);
@@ -30,7 +37,7 @@ export function InplaceSearch({ kind, postLabel = "吃瓜帖", scope, onOpenVide
   /* 请求序号：新关键词或清空时自增，过期请求的结果直接丢弃 */
   const seqRef = useRef(0);
 
-  const run = async (keyword: string, p: number) => {
+  const run = async (keyword: string, p: number, sortOverride: string = sort, cateOverride: string = cate) => {
     if (p > 1 && busy.current) return;
     const seq = p === 1 ? ++seqRef.current : seqRef.current;
     busy.current = true;
@@ -38,7 +45,7 @@ export function InplaceSearch({ kind, postLabel = "吃瓜帖", scope, onOpenVide
     try {
       const res = kind === "post"
         ? await api.searchPosts(keyword, p, 20)
-        : await api.search(keyword, p, 20, "video");
+        : await api.search(keyword, p, 20, "video", showFilters ? sortOverride : undefined, showFilters ? cateOverride : undefined);
       if (seq !== seqRef.current) return;
       if (kind === "post") {
         const list = (res?.items || []) as unknown as Post[];
@@ -72,13 +79,39 @@ export function InplaceSearch({ kind, postLabel = "吃瓜帖", scope, onOpenVide
 
   const submit = (k: string) => {
     const kk = k.trim();
-    if (!kk) return;
-    setSubmitted(kk);
+    /* thePorny 的搜索页允许不带关键词，用站点自己的 `keywords:"1"` 表示「全部」，
+       这样「按最新/最热浏览」才成立；其它源仍然要求输入关键词。 */
+    if (!kk && !showFilters) return;
+    setSubmitted(kk || "全部");
     setItems([]);
     setPosts([]);
     setPage(0);
     setPages(1);
     run(kk, 1);
+  };
+
+  /* 切排序 / 切分类：必须把新值直接传进 run，state 是异步的。
+     还没搜过就直接点排序 = 按该排序浏览全部（站点的 keywords:"1"）。 */
+  const pickSort = (value: string) => {
+    if (value === sort) return;
+    setSort(value);
+    setItems([]);
+    setPage(0);
+    setPages(1);
+    setErr(null);
+    if (submitted) run(submitted === "全部" ? "" : submitted, 1, value, cate);
+    else if (showFilters) { setSubmitted("全部"); run("", 1, value, cate); }
+  };
+
+  const pickCate = (value: string) => {
+    if (value === cate) return;
+    setCate(value);
+    setItems([]);
+    setPage(0);
+    setPages(1);
+    setErr(null);
+    if (submitted) run(submitted === "全部" ? "" : submitted, 1, sort, value);
+    else if (showFilters) { setSubmitted("全部"); run("", 1, sort, value); }
   };
 
   const count = kind === "post" ? posts.length : items.length;
@@ -97,9 +130,28 @@ export function InplaceSearch({ kind, postLabel = "吃瓜帖", scope, onOpenVide
         </form>
       </div>
 
+      {showFilters && (
+        <div className="shrink-0 bg-s1 px-4 pb-2.5 flex flex-col gap-2">
+          <div className="flex gap-2 scroll-x">
+            {TP_SORTS.map((s) => (
+              <button key={s.value} onClick={() => pickSort(s.value)}
+                className={`shrink-0 px-4 h-8 rounded-(--r-ctl) text-[12px] font-semibold pressable ${sort === s.value ? "tonal text-on-sec" : "bg-s3 text-mut"}`}
+                style={sort === s.value ? { background: "var(--p-sec)", color: "var(--p-primary)" } : undefined}>{s.label}</button>
+            ))}
+          </div>
+          <div className="flex gap-2 scroll-x">
+            {TP_SEARCH_CATES.map((c) => (
+              <button key={c.value} onClick={() => pickCate(c.value)}
+                className={`shrink-0 px-3.5 h-7 rounded-full text-[11.5px] font-semibold pressable ${cate === c.value ? "tonal text-on-sec" : "bg-s3 text-mut"}`}
+                style={cate === c.value ? { background: "var(--p-sec)", color: "var(--p-primary)" } : undefined}>{c.label}</button>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="flex-1 scroll-y px-4 pt-3 pb-8">
         {!submitted ? (
-          <div className="flex justify-center py-20"><span className="text-[12px] text-mut">{kind === "post" ? `输入关键词，在本栏目内搜索${postLabel}` : `输入关键词，在本栏目内搜索${videoLabel}`}</span></div>
+          <div className="flex justify-center py-20"><span className="text-[12px] text-mut">{kind === "post" ? `输入关键词，在本栏目内搜索${postLabel}` : showFilters ? "输入关键词搜索，或直接按最新/最热浏览全部" : `输入关键词，在本栏目内搜索${videoLabel}`}</span></div>
         ) : loading && !count ? (
           <div className="flex justify-center py-12"><div className="w-8 h-8 spinner" /></div>
         ) : count ? (

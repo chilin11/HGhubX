@@ -5,14 +5,21 @@ import { useStore } from "../store";
 import { Masonry, RankRow } from "../components/cards";
 import { Empty, Img } from "../components/ui";
 import { IBack, IClose, IFireF, IRefresh, ISearch, ITrophy } from "../icons";
+import { TP_SEARCH_CATES, TP_SORTS, useProtocolValue } from "../protocol";
 
 const HOT_TAGS = ["都市", "逆袭", "古风", "系统", "后宫", "校园", "仙侠", "职场", "大男主", "御姐", "脑洞", "奇幻"];
 
 export default function Search({ active, wide }: { active: boolean; wide: boolean }) {
   const { push, searchHist, addSearch, clearSearchHist, toast } = useStore();
+  /* thePorny 的搜索页支持「最新/最热」排序 + 分类过滤（站点唯一支持排序的地方）；
+     黄果 AI 的搜索接口没有这两个维度，不显示。 */
+  const isTp = useProtocolValue().protocol === "theporny";
+  const [sort, setSort] = useState<string>("time");
+  const [cate, setCate] = useState<string>("all");
   const [q, setQ] = useState("");
   const [submitted, setSubmitted] = useState("");
   const [tab, setTab] = useState<"video" | "post">("video");
+  const showFilters = isTp && tab === "video";
   const [items, setItems] = useState<VideoCard[]>([]);
   const [posts, setPosts] = useState<Post[]>([]);
   const [page, setPage] = useState(0);
@@ -38,13 +45,15 @@ export default function Search({ active, wide }: { active: boolean; wide: boolea
     if (active) refreshHot();
   }, [active]);
 
-  const run = async (keyword: string, p: number, kind: "video" | "post" = tab) => {
+  const run = async (keyword: string, p: number, kind: "video" | "post" = tab, sortOverride: string = sort, cateOverride: string = cate) => {
     if (p > 1 && (busy.current || p > pages)) return;
     const seq = p === 1 ? ++seqRef.current : seqRef.current;
     busy.current = true;
     setLoading(true);
     try {
-      const res = await api.search(keyword, p, 20, kind);
+      const res = showFilters
+        ? await api.search(keyword, p, 20, kind, sortOverride, cateOverride)
+        : await api.search(keyword, p, 20, kind);
       if (seq !== seqRef.current) return;
       if (kind === "post") {
         const list = (res?.items || []) as unknown as Post[];
@@ -88,14 +97,36 @@ export default function Search({ active, wide }: { active: boolean; wide: boolea
 
   const submit = (keyword: string) => {
     const k = keyword.trim();
-    if (!k) return;
-    setSubmitted(k);
+    // thePorny 允许不带关键词浏览（站点用 keywords:"1" 表示全部）
+    if (!k && !showFilters) return;
+    setSubmitted(k || "全部");
     addSearch(k);
     setItems([]);
     setPosts([]);
     setPage(0);
     setPages(1);
     run(k, 1);
+  };
+
+  /* 切排序 / 切分类：必须把新值直接传进 run（state 是异步的） */
+  const pickSort = (value: string) => {
+    if (value === sort) return;
+    setSort(value);
+    setItems([]);
+    setPage(0);
+    setPages(1);
+    setErr(null);
+    void run(submitted === "全部" ? "" : submitted, 1, "video", value, cate);
+  };
+
+  const pickCate = (value: string) => {
+    if (value === cate) return;
+    setCate(value);
+    setItems([]);
+    setPage(0);
+    setPages(1);
+    setErr(null);
+    void run(submitted === "全部" ? "" : submitted, 1, "video", sort, value);
   };
 
   const querying = submitted.length > 0;
@@ -116,6 +147,26 @@ export default function Search({ active, wide }: { active: boolean; wide: boolea
           <ITrophy size={19} />
         </button>
       </div>
+
+      {/* thePorny：站点搜索页的「最新 / 最热」+ 分类过滤（唯一支持排序的地方） */}
+      {showFilters && (
+        <div className="shrink-0 px-4 pb-2.5 flex flex-col gap-2">
+          <div className="flex gap-2 scroll-x">
+            {TP_SORTS.map((s) => (
+              <button key={s.value} onClick={() => pickSort(s.value)}
+                className={`shrink-0 px-4 h-8 rounded-(--r-ctl) text-[12px] font-semibold pressable ${sort === s.value ? "tonal text-on-sec" : "bg-s3 text-mut"}`}
+                style={sort === s.value ? { background: "var(--p-sec)", color: "var(--p-primary)" } : undefined}>{s.label}</button>
+            ))}
+          </div>
+          <div className="flex gap-2 scroll-x">
+            {TP_SEARCH_CATES.map((c) => (
+              <button key={c.value} onClick={() => pickCate(c.value)}
+                className={`shrink-0 px-3.5 h-7 rounded-full text-[11.5px] font-semibold pressable ${cate === c.value ? "tonal text-on-sec" : "bg-s3 text-mut"}`}
+                style={cate === c.value ? { background: "var(--p-sec)", color: "var(--p-primary)" } : undefined}>{c.label}</button>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="flex-1 scroll-y px-4 pb-24">
         {!querying ? (
@@ -283,7 +334,7 @@ export function RankPage({ onBack, wide }: { onBack: () => void; wide: boolean }
         ) : items.length ? (
           items.map((it) => (
             <RankRow key={`${it.video_id}-${it.rank}`} item={it} metricMax={max}
-              onOpen={() => push({ kind: "feed", videoIds: items.map((x) => x.video_id), index: items.findIndex((x) => x.video_id === it.video_id), title: "HG 热榜" })} />
+              onOpen={() => push({ kind: "feed", videoIds: items.map((x) => String(x.video_id)), index: items.findIndex((x) => x.video_id === it.video_id), title: "HG 热榜" })} />
           ))
         ) : (
           <Empty icon={<ITrophy size={26} />} title="榜单暂时为空" sub="稍后再来看看，或者去首页刷刷推荐" />

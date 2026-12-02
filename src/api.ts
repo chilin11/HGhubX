@@ -116,6 +116,39 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   }
 }
 
+/* ── id 归一化 ───────────────────────────────────────────────
+ * 黄果 AI 的 `/api/*` 返回**数字** id，thePorny 返回**字符串** id。
+ * 前端一律按字符串使用（`VideoId = string`），这里是唯一的转换点。
+ *
+ * 为什么必须在边界做：Tauri 命令 `api_play(id: String)` 是强类型的，
+ * 传数字过去 serde 会直接报 `invalid type: integer, expected a string`，
+ * 界面上表现为「invalid id」。类型注解不会在运行时转换，只能显式归一化。
+ */
+
+/** 任意 id → 字符串（null/undefined → ""）。 */
+const sid = (v: unknown): string => (typeof v === "string" ? v : v == null ? "" : String(v));
+
+/** 视频卡：把 id 归一化，其余字段原样保留。 */
+const asCard = (v: VideoCard | null | undefined): VideoCard =>
+  ({ ...(v as VideoCard), id: sid(v?.id) });
+
+const asCards = (list: VideoCard[] | null | undefined): VideoCard[] =>
+  Array.isArray(list) ? list.map(asCard) : [];
+
+/** 分页结果：条目归一化，pagination 原样。 */
+const asPaged = <T extends { id: unknown }>(r: { items?: T[]; pagination?: Paged<VideoCard>["pagination"] } | null | undefined) => {
+  const items = Array.isArray(r?.items) ? r!.items.map((x) => ({ ...x, id: sid(x.id) })) : [];
+  // 空响应也要给出合法 pagination：调用方会读 pages 判断「还有没有下一页」
+  const pagination = r?.pagination ?? { page: 1, pages: 1, size: items.length, total: items.length };
+  return { items, pagination } as { items: T[]; pagination: Paged<VideoCard>["pagination"] };
+};
+
+/** 详情：id 归一化；author.id 保持数字（它是用户 id，不是视频 id）。 */
+const asDetail = (d: Detail | null | undefined): Detail => ({ ...(d as Detail), id: sid(d?.id) });
+
+/** 播放信息：id 归一化。 */
+const asPlay = (p: PlayInfo | null | undefined): PlayInfo => ({ ...(p as PlayInfo), id: sid(p?.id) });
+
 /* ── 接口 ───────────────────────────────────────────────── */
 
 export const api = {
@@ -135,23 +168,31 @@ export const api = {
   logout: () => call<{ ok: boolean }>("api_logout"),
   me: () => call<User>("api_me"),
 
-  feed: (page = 1, size = 20) => call<Paged<VideoCard>>("api_feed", { page, size }),
+  /** 首页列表。`pool` 只对 thePorny 有意义：站点的 5 个固定内容池
+   *  （home_recent / home_hot / home_vip / home_japan / home_high）。 */
+  feed: (page = 1, size = 20, pool?: string) =>
+    call<Paged<VideoCard>>("api_feed", { page, size, pool: pool ?? null }).then(asPaged),
   topics: () => call<{ items: TopicCard[] }>("api_topics"),
   topic: (slug: string) => call<TopicDetail>("api_topic", { slug }),
   tags: () => call<{ categories: TagGroup[] }>("api_tags"),
   tagVideos: (tag: string, page = 1, size = 20) =>
-    call<Paged<VideoCard>>("api_tag_videos", { tag, page, size }),
+    call<Paged<VideoCard>>("api_tag_videos", { tag, page, size }).then(asPaged),
   category: (cate: string, page = 1, size = 20, sort?: string) =>
-    call<Paged<VideoCard>>("api_category", { cate, page, size, sort: sort ?? null }),
+    call<Paged<VideoCard>>("api_category", { cate, page, size, sort: sort ?? null }).then(asPaged),
   originalVideos: (cate: string, page = 1, size = 20, sort?: string) =>
-    call<Paged<VideoCard>>("api_original_videos", { cate, page, size, sort: sort ?? null }),
+    call<Paged<VideoCard>>("api_original_videos", { cate, page, size, sort: sort ?? null }).then(asPaged),
   rank: (kind: "hot" | "recommend" | "potential") =>
-    call<{ type: string; items: RankItem[] }>("api_rank", { kind }),
-  /** 全站搜索。`kind` 省略时后端只搜短剧；吃瓜帖要显式传 "post"（issue #34）。 */
-  search: (q: string, page = 1, size = 20, kind?: "video" | "post") =>
+    call<{ type: string; items: RankItem[] }>("api_rank", { kind }).then((r) => ({
+      ...r,
+      items: Array.isArray(r?.items) ? r.items.map((x) => ({ ...x, video_id: sid(x.video_id) })) : [],
+    })),
+  /** 全站搜索。`kind` 省略时后端只搜短剧；吃瓜帖要显式传 "post"（issue #34）。
+   *  `sort` / `cate` 只对 thePorny 有意义：站点唯一支持排序的入口就是搜索页
+   *  （`sortBy=time|views` + `filterCategory=all|91|taiwan|japan|eu`）。 */
+  search: (q: string, page = 1, size = 20, kind?: "video" | "post", sort?: string, cate?: string) =>
     call<{ items: VideoCard[]; pagination: Paged<VideoCard>["pagination"]; keyword: string }>(
-      "api_search", { q, page, size, kind: kind ?? null },
-    ),
+      "api_search", { q, page, size, kind: kind ?? null, sort: sort ?? null, cate: cate ?? null },
+    ).then((r) => ({ ...r, items: asCards(r?.items) })),
   /** 只搜吃瓜帖：返回结构是 Post 而不是 VideoCard。 */
   searchPosts: (q: string, page = 1, size = 20) =>
     call<{ items: Post[]; pagination: Paged<Post>["pagination"]; keyword: string }>(
@@ -164,12 +205,12 @@ export const api = {
   /** 吃瓜帖视频：详情里 video_url 恒为空，地址由 playback 接口下发（可能多段）。 */
   postPlayback: (id: number) => call<{ mode?: number; videos?: { index: number; url: string }[] }>("api_post_playback", { id }),
 
-  video: (id: number) => call<Detail>("api_video", { id }),
-  play: (id: number, ep: number) => call<PlayInfo>("api_play", { id, ep }),
+  video: (id: string) => call<Detail>("api_video", { id }).then(asDetail),
+  play: (id: string, ep: number) => call<PlayInfo>("api_play", { id, ep }).then(asPlay),
 
-  comments: (id: number, ep: number, page = 1, size = 20) =>
+  comments: (id: string, ep: number, page = 1, size = 20) =>
     call<CommentPage>("api_comments", { id, ep, page, size }),
-  commentSend: (id: number, ep: number, text: string, replyId?: number) =>
+  commentSend: (id: string, ep: number, text: string, replyId?: number) =>
     call<unknown>("api_comment_send", { id, ep, text, replyId: replyId ?? null }),
 
   clearCache: () => invoke<void>("cache_clear"),
@@ -180,14 +221,21 @@ export const api = {
   postCategories: () => call<{ items: PostCategory[] }>("api_post_categories"),
   postCategory: (route: string, page = 1, size = 20, sort?: string) =>
     call<Paged<Post>>("api_post_category", { route, page, size, sort: sort ?? null }),
-  related: (id: number) => call<{ items: VideoCard[] }>("api_related", { id }),
-  following: (page = 1, size = 20) => call<Paged<VideoCard>>("api_following", { page, size }),
+  related: (id: string) =>
+    call<{ items: VideoCard[] }>("api_related", { id }).then((r) => ({ items: asCards(r?.items) })),
+  following: (page = 1, size = 20) =>
+    call<Paged<VideoCard>>("api_following", { page, size }).then(asPaged),
   user: (id: number) => call<UserProfile>("api_user", { id }),
   userStats: (id: number) => call<{ user_id: number; like_count: number; following: number; followers: number; video_count: number; post_count: number }>("api_user_stats", { id }),
-  userVideos: (id: number, page = 1, size = 20) => call<Paged<VideoCard>>("api_user_videos", { id, page, size }),
-  like: (id: number, ep: number, on: boolean) => call<unknown>("api_like", { id, ep, on }),
-  collect: (id: number, on: boolean) => call<unknown>("api_collect", { id, on }),
+  userVideos: (id: number, page = 1, size = 20) =>
+    call<Paged<VideoCard>>("api_user_videos", { id, page, size }).then(asPaged),
+  like: (id: string, ep: number, on: boolean) => call<unknown>("api_like", { id, ep, on }),
+  collect: (id: string, on: boolean) => call<unknown>("api_collect", { id, on }),
   follow: (uid: number, on: boolean) => call<unknown>("api_follow", { uid, on }),
+
+  /** 当前线路的协议与分类（thePorny / 黄果 AI 是两套后端） */
+  protocol: () =>
+    call<{ protocol: string; base: string; categories: { id: string; name: string }[] }>("api_protocol"),
 
   /* 线路（数据源）：固定线路写死在 Rust 侧，镜像线路从地址发布页拉、推荐镜像从发布入口页拉 */
   lineState: () => call<LineState>("line_state"),
@@ -270,7 +318,7 @@ export const hostOf = (url: string) => {
 export async function selfTest(): Promise<string> {
   const steps: string[] = [];
   try {
-    const info = await api.play(117, 3);
+    const info = await api.play("117", 3);
     steps.push(`play:${info?.video_url ? "ok" : "empty"}`);
     const hlsUrl = `${LOCAL}/hls?u=${encodeURIComponent(info.video_url)}`;
     const r1 = await fetch(hlsUrl);

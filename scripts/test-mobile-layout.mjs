@@ -34,6 +34,9 @@ try {
         if (cmd === "playback_log_status") return Promise.resolve({ enabled: false, path: null, error: null });
         if (cmd === "debug_log") return Promise.resolve();
         if (cmd === "line_auto") return Promise.resolve({ base: "https://fixture.invalid", previous: "https://fixture.invalid", switched: false, pick: { tier: "main", ms: 1, reason: "fixture", candidates: [] } });
+        // 视频源状态与站点协议：首页/分类启动时各读一次（thePorny 适配后新增 api_protocol）
+        if (cmd === "line_state") return Promise.resolve({ base: "https://fixture.invalid", default: "https://fixture.invalid", fixed: [] });
+        if (cmd === "api_protocol") return Promise.resolve({ protocol: "hg", base: "https://fixture.invalid", categories: [] });
         if (["api_feed", "api_category", "api_posts", "api_original_videos", "api_post_category", "api_search_hot"].includes(cmd)) return Promise.resolve(emptyPage);
         // App's development-only playback self-test must not fetch media upstream.
         if (cmd === "api_play") return Promise.reject("Layout fixture has no playback media");

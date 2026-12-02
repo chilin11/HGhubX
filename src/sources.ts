@@ -19,9 +19,13 @@ export type SourceCheck = { ok: boolean; ms: number; status?: number; error?: st
 export const NOTE_MAX = 20;
 export const GROUP_MAX = 12;
 
-/** 内置源：只放实测可用的同服务入口（`.ai` 2026-12-02 实测 /api 404，不内置）。 */
+/** 内置源。两个站是**两套不同的后端协议**（见 src-tauri/src/lines.rs）：
+ *  - huangguoai.com：`/api/*` + `{status,data}`，多集短剧
+ *  - theporny.com：`POST /js` + AES 信封，单片视频
+ * `.ai` 2026-12-02 实测 /api 404，不内置。 */
 export const BUILTIN_SOURCES: { url: string; note: string }[] = [
   { url: "https://huangguoai.com", note: "主站" },
+  { url: "https://theporny.com", note: "thePorny" },
 ];
 
 export const sourceId = (url: string) => `site:${url}`;
@@ -104,6 +108,22 @@ export function validateSourceUrl(raw: string, existing: string[] = []): UrlChec
 }
 
 export const sourceName = (e: Pick<SourceEntry, "note" | "url">) => e.note || hostOfUrl(e.url);
+
+/** 站点后端协议（与 Rust `lines::protocol_of` 同一套规则）。
+ *  只用于展示与文案，真正分发在 Rust 侧；两边不一致时以 Rust 为准。 */
+export type SiteProtocol = "hg" | "theporny";
+
+const THEPORNY_HOSTS = ["theporny.com", "madoumedia.org", "xchina.day", "xchina.tube"];
+
+export function protocolOf(url: string): SiteProtocol {
+  const host = hostOfUrl(url).toLowerCase();
+  if (host === "huangguoai.com") return "hg";
+  if (THEPORNY_HOSTS.includes(host) || host.includes("theporny")) return "theporny";
+  return "hg";
+}
+
+/** 协议短标签，列表里用 */
+export const protocolLabelOf = (url: string) => (protocolOf(url) === "theporny" ? "单片" : "短剧");
 export const hostOfUrl = (url: string) => { try { return new URL(url).host; } catch { return url; } };
 
 /** 「3 分钟前」式的相对时间 */

@@ -90,20 +90,20 @@ async function main() {
 
   api.boot = async () => ({ user: null, logged_in: false, base: "https://fixture.invalid", strict_security: true });
   api.related = async () => ({ items: [] } as unknown as Awaited<ReturnType<typeof api.related>>);
-  api.video = async (id: number) => { results.videoCalls++; if (detailDelay) await new Promise((r) => setTimeout(r, detailDelay)); return ({
-    id, title: id === 992 ? "重设计验证：长标题短剧示例，第二行用于检查标题折行与遮挡" : `短剧 ${id}`,
+  api.video = async (id: string) => { results.videoCalls++; if (detailDelay) await new Promise((r) => setTimeout(r, detailDelay)); return ({
+    id, title: id === "992" ? "重设计验证：长标题短剧示例，第二行用于检查标题折行与遮挡" : `短剧 ${id}`,
     description: "测试简介", cover: "fixture-cover", tags: [], score: 8.6,
     episode_count: 12, total_episodes: 12,
-    episodes: Array.from({ length: id === 992 ? 12 : 1 }, (_, i) => ({ ep_num: i + 1, title: `第${i + 1}集`, duration: 90, status: 1 })),
+    episodes: Array.from({ length: id === "992" ? 12 : 1 }, (_, i) => ({ ep_num: i + 1, title: `第${i + 1}集`, duration: 90, status: 1 })),
     counts: { like: 1200, collect: 356, comment: 48, hot: 0 },
     author: { id: 1, name: "Fixture" }, is_finished: true, is_original: 0,
   } as unknown as Awaited<ReturnType<typeof api.video>>); };
-  api.play = async (id: number, ep: number) => {
+  api.play = async (id: string, ep: number) => {
     results.playCalls++;
     if (results.playCalls <= playFail) throw new Error("服务器暂时不可用（HTTP 503），可稍后重试或切换视频源");
     return playInfo(id, ep);
   };
-  const playInfo = (id: number, ep: number) => ({ id, ep_num: ep, title: `${id}-${ep}`, duration: 90, video_url: `https://media.fixture.invalid/${id}/${ep}.m3u8` } as unknown as Awaited<ReturnType<typeof api.play>>);
+  const playInfo = (id: string, ep: number) => ({ id, ep_num: ep, title: `${id}-${ep}`, duration: 90, video_url: `https://media.fixture.invalid/${id}/${ep}.m3u8` } as unknown as Awaited<ReturnType<typeof api.play>>);
 
   if (homeMode) {
     localStorage.setItem("hghub_app_v1", JSON.stringify({
@@ -127,7 +127,7 @@ async function main() {
 
   createRoot(document.querySelector("#root")!).render(
     <AppProvider>
-      <Feed videoIds={[991, 992, 993]} startIndex={1} startEp={Number(params.get("ep") || 3)} mode={homeMode ? "home" : "context"} title="重设计验证"
+      <Feed videoIds={["991", "992", "993"]} startIndex={1} startEp={Number(params.get("ep") || 3)} mode={homeMode ? "home" : "context"} title="重设计验证"
         active bottomInset={Number(params.get("inset") || 0)} onBack={() => {}} />
       <ToastHost />
       <StackProbe />

@@ -1,7 +1,8 @@
 export type Author = { id: number; name: string; avatar?: string; followers?: number };
 
 export type VideoCard = {
-  id: number;
+  /** 视频 id：黄果 AI 是数字，thePorny 是字符串；统一按字符串处理 */
+  id: VideoId;
   title: string;
   cover: string;
   description?: string;
@@ -27,8 +28,11 @@ export type Paged<T> = { items: T[]; pagination: Pagination };
 
 export type Episode = { ep_num: number; title: string; duration: number; status: number };
 
+/** 视频 id：两种源可能给数字或字符串，落库与比较一律用字符串。 */
+export type VideoId = string;
+
 export type Detail = {
-  id: number;
+  id: VideoId;
   title: string;
   description: string;
   cover: string;
@@ -51,7 +55,7 @@ export type Detail = {
 };
 
 export type PlayInfo = {
-  id: number;
+  id: VideoId;
   ep_num: number;
   duration: number;
   title: string;
@@ -62,7 +66,7 @@ export type PlayInfo = {
 
 export type RankItem = {
   rank: number;
-  video_id: number;
+  video_id: VideoId;
   title: string;
   cover: string;
   tags: string[];

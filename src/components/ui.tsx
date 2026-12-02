@@ -193,18 +193,46 @@ export function CloseBtn({ onClick }: { onClick: () => void }) {
 }
 
 /* ——— 图片（骨架 + 渐显，自动走本地解密协议） ——— */
+/** 封面重试次数。
+ *
+ * 封面走本地协议 `/img` → 上游带 `auth_key` 的时效 URL → AES 解密，
+ * 中间任何一跳抖动（并发抢带宽、CDN 限速、解密偶发失败）都会让这张图 502。
+ * 原来一次失败就永久灰块，表现为「分类里只有一部分缩略图」。
+ * 这里退避重试：400ms → 1.2s → 2.8s，三次都失败才认输。 */
+const IMG_RETRY_DELAYS = [400, 1200, 2800];
+
 export function Img({ src, alt = "", className = "", eager = false, raw = false }: {
   src: string; alt?: string; className?: string; eager?: boolean; raw?: boolean;
 }) {
   const [ok, setOk] = useState(false);
   const [err, setErr] = useState(false);
-  const url = raw ? src : cover(src);
+  /* 每次重试换一个 cache-buster：本地协议对成功结果有缓存，但对失败不缓存，
+     加参数能绕开 WebView 自身的负缓存，确保真的重新请求。 */
+  const [attempt, setAttempt] = useState(0);
+  const base = raw ? src : cover(src);
+  const url = attempt === 0 ? base : `${base}${base.includes("?") ? "&" : "?"}r=${attempt}`;
+  const timer = useRef<number | null>(null);
+  useEffect(() => () => { if (timer.current) window.clearTimeout(timer.current); }, []);
+  /* src 变了（切源/换页）就重置状态，否则沿用上一张图的失败态 */
+  useEffect(() => { setOk(false); setErr(false); setAttempt(0); }, [base]);
+
   return (
     <div className={`absolute inset-0 overflow-hidden ${className}`}>
       {!ok && !err && <div className="absolute inset-0 shimmer" />}
       {err && <div className="absolute inset-0 bg-s3" />}
-      <img src={url} alt={alt} loading={eager ? "eager" : "lazy"} onLoad={() => setOk(true)} onError={() => setErr(true)}
-        className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${ok ? "opacity-100" : "opacity-0"}`} draggable={false} />
+      {!base ? null : (
+        <img src={url} alt={alt} loading={eager ? "eager" : "lazy"}
+          onLoad={() => { setOk(true); setErr(false); }}
+          onError={() => {
+            if (attempt < IMG_RETRY_DELAYS.length) {
+              const delay = IMG_RETRY_DELAYS[attempt];
+              timer.current = window.setTimeout(() => setAttempt((n) => n + 1), delay);
+            } else {
+              setErr(true);
+            }
+          }}
+          className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${ok ? "opacity-100" : "opacity-0"}`} draggable={false} />
+      )}
     </div>
   );
 }

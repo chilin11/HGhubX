@@ -9,7 +9,7 @@ import { IClose, IHeart, ISendF } from "../icons";
 
 /* ================= 选集 ================= */
 export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bare = false, status = "ok", onRetry }: {
-  videoId: number; episodes: Episode[]; current: number; onPick: (ep: number) => void; onClose: () => void;
+  videoId: string; episodes: Episode[]; current: number; onPick: (ep: number) => void; onClose: () => void;
   /** 嵌在双栏抽屉里时，隐藏自带的标题栏与底注 */
   bare?: boolean;
   /** 详情（选集）请求状态：加载中 / 失败可重试 / 已返回 */
@@ -59,7 +59,7 @@ export function EpisodesPanel({ videoId, episodes, current, onPick, onClose, bar
 
 /* ================= 评论 ================= */
 export function CommentsPanel({ videoId, ep, total, kind = "video", onClose }: {
-  videoId: number; ep: number; total: number; kind?: "video" | "post"; onClose: () => void;
+  videoId: string; ep: number; total: number; kind?: "video" | "post"; onClose: () => void;
 }) {
   const { user, setLoginOpen, toast } = useStore();
   const [items, setItems] = useState<Comment[]>([]);
@@ -74,7 +74,7 @@ export function CommentsPanel({ videoId, ep, total, kind = "video", onClose }: {
     setLoading(true);
     try {
       const res: CommentPage | null = kind === "post"
-        ? await api.postComments(videoId, p, 20)
+        ? await api.postComments(Number(videoId), p, 20)
         : await api.comments(videoId, ep, p, 20);
       setItems((prev) => {
         const base = p === 1 ? [] : prev;

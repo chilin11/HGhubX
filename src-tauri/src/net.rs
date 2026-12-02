@@ -911,6 +911,81 @@ fn edge_redirect_target(
     network_policy::redirect_target(current, location)
 }
 
+/// 不可信 POST 的统一入口：与 [`get`] 共用同一套目标校验 / DNS 固定 / 客户端缓存，
+/// 只是多了一个 JSON 请求体和可选的 Authorization 头。重定向一律不跟随
+/// （带请求体的请求跟随重定向会丢掉 body，也会绕过目标检查）。
+///
+/// 返回 `(status, body_text)`；4xx/5xx 不当作错误，交给调用方判定
+/// ——thePorny 的 `403 blocked` 是 WAF 语义，不是链路故障，不能在这里吞掉。
+/// 解析模式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DnsMode {
+    /// 固定解析结果（默认，可校验 IP、抗 DNS 污染）
+    Pinned,
+    /// 走内置 DoH 解析（系统 DNS 被污染/失败时用）
+    PublicDns,
+    /// 交给系统（走系统代理 / 隧道）
+    System,
+}
+
+async fn post_json_inner(
+    raw: &str,
+    body: Value,
+    timeout: Duration,
+    accept: Option<&str>,
+    referer: Option<&str>,
+    origin: Option<&str>,
+    authorization: Option<&str>,
+    mode: DnsMode,
+) -> Result<(u16, String), String> {
+    tokio::time::timeout(timeout, async {
+        let next = network_policy::parse_target(raw)?;
+        let (target, http) = if mode == DnsMode::System {
+            (next, Arc::new(build_client("", &[])?))
+        } else {
+            client_for_dns(next.as_str(), mode == DnsMode::PublicDns).await?
+        };
+        let mut request = http.post(target).timeout(timeout).json(&body);
+        if let Some(value) = accept {
+            request = request.header("Accept", value);
+        }
+        if let Some(value) = referer {
+            request = request.header("Referer", value);
+        }
+        // 浏览器跨域请求必带 Origin，部分站点的风控会据此判定来源
+        if let Some(value) = origin {
+            request = request.header("Origin", value);
+        }
+        if let Some(value) = authorization {
+            request = request.header("Authorization", value);
+        }
+        let response = request.send().await.map_err(|e| err_text(&e))?;
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            // 带请求体不跟随：宁可报错，也不把 body 重放到未校验的地址
+            return Err("业务接口重定向已拒绝".to_string());
+        }
+        let text = response.text().await.map_err(|e| err_text(&e))?;
+        Ok((status, text))
+    })
+    .await
+    .map_err(|_| "请求超时".to_string())?
+}
+
+/// 显式指定解析模式 + Origin 的 POST（第三方站点用）。
+pub async fn post_json_mode(
+    raw: &str,
+    body: Value,
+    timeout: Duration,
+    accept: Option<&str>,
+    referer: Option<&str>,
+    origin: Option<&str>,
+    authorization: Option<&str>,
+    mode: DnsMode,
+) -> Result<(u16, String), String> {
+    post_json_inner(raw, body, timeout, accept, referer, origin, authorization, mode).await
+}
+
 /// 业务请求：`{origin}{path}` 直连，方法与 JSON 请求体原样发送。
 /// 旧信封入口已停用，这里不再回退到它，避免每次请求先吃一轮 503 重试。
 pub async fn edge(

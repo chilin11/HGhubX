@@ -564,11 +564,25 @@ pub async fn api_me(state: State<'_, Api>) -> Result<Value, String> {
 /* ───────────────────────── 列表 ───────────────────────── */
 
 #[tauri::command]
-pub async fn api_feed(state: State<'_, Api>, page: u32, size: u32) -> Result<Value, String> {
+pub async fn api_feed(
+    state: State<'_, Api>,
+    page: u32,
+    size: u32,
+    pool: Option<String>,
+) -> Result<Value, String> {
+    // thePorny 的首页是站点的 5 个固定内容池（`home_recent` / `home_hot` / …），
+    // 不是全局 feed；`pool` 由前端首页的「最新上传 / 当前热播 / VIP专区 / …」传入。
+    if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
+        let _ = size;
+        return crate::tp::feed(page, pool.as_deref().unwrap_or(DEFAULT_TP_POOL)).await;
+    }
     state
         .get(&format!("/api/videos?page={page}&size={size}"))
         .await
 }
+
+/// thePorny 首页默认内容池（站点 `updateTitleNames()` 的第一项：最新上传）。
+const DEFAULT_TP_POOL: &str = "home_recent";
 
 /// 原创频道，返回分页视频卡（结构同 api_feed）。
 /// `cate="all"` 走 `/api/videos?is_original=1`；`ai-duanju`/`ai-manju` 走
@@ -581,6 +595,11 @@ pub async fn api_original_videos(
     size: u32,
     sort: Option<String>,
 ) -> Result<Value, String> {
+    // thePorny 没有「原创频道」这个维度，退回普通列表，别让它打不存在的接口
+    if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
+        let _ = (cate, size, &sort);
+        return crate::tp::feed(page, DEFAULT_TP_POOL).await;
+    }
     let sort = match sort.as_deref() {
         Some(s) if !s.trim().is_empty() => format!("&sort={s}"),
         _ => String::new(),
@@ -636,6 +655,11 @@ pub async fn api_category(
     size: u32,
     sort: Option<String>,
 ) -> Result<Value, String> {
+    // thePorny 的分类就是列表的 `type` 参数，没有单独的排序维度
+    if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
+        let _ = (size, &sort);
+        return crate::tp::feed(page, &cate).await;
+    }
     let sort = match sort.as_deref() {
         Some(s) if !s.trim().is_empty() => format!("&sort={s}"),
         _ => String::new(),
@@ -667,7 +691,18 @@ pub async fn api_search(
     page: u32,
     size: u32,
     kind: Option<String>,
+    sort: Option<String>,
+    cate: Option<String>,
 ) -> Result<Value, String> {
+    // thePorny 只有视频搜索，没有吃瓜帖
+    if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
+        let _ = size;
+        if kind.as_deref() == Some("post") {
+            return Ok(json!({ "items": [], "keyword": q, "pagination": { "page": page, "pages": 0, "size": 0, "total": 0 } }));
+        }
+        // 站点唯一的排序入口：/searchSevenVideos 的 sortBy + filterCategory
+        return crate::tp::search_sorted(&q, page, sort.as_deref(), cate.as_deref()).await;
+    }
     let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
     let scope = match kind.as_deref() {
         Some("post") => "&type=post",
@@ -721,8 +756,12 @@ pub async fn api_post_playback(state: State<'_, Api>, id: i64) -> Result<Value, 
 /* ───────────────────────── 详情 / 播放 ───────────────────────── */
 
 #[tauri::command]
-pub async fn api_video(state: State<'_, Api>, id: i64) -> Result<Value, String> {
-    state.get(&format!("/api/videos/{id}")).await
+pub async fn api_video(state: State<'_, Api>, id: String) -> Result<Value, String> {
+    if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
+        return crate::tp::detail(&id).await;
+    }
+    let numeric: i64 = id.parse().map_err(|_| "视频 id 无效".to_string())?;
+    state.get(&format!("/api/videos/{numeric}")).await
 }
 
 fn non_empty(v: Option<&Value>) -> Option<&Value> {
@@ -755,7 +794,17 @@ fn has_play_url(info: &Value) -> bool {
 }
 
 #[tauri::command]
-pub async fn api_play(state: State<'_, Api>, id: i64, ep: u32) -> Result<Value, String> {
+pub async fn api_play(state: State<'_, Api>, id: String, ep: u32) -> Result<Value, String> {
+    // thePorny 单片：没有「集」，详情里直接给 m3u8
+    if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
+        return crate::tp::play(&id, ep).await;
+    }
+    let numeric: i64 = id.parse().map_err(|_| "视频 id 无效".to_string())?;
+    play_hg(state, numeric, ep).await
+}
+
+/// 黄果 AI 的播放：新接口优先，失败退回旧接口。
+async fn play_hg(state: State<'_, Api>, id: i64, ep: u32) -> Result<Value, String> {
     // 优先走新接口；失败或没有可用地址时退回旧接口，两者都不行就返回新接口的结果/错误。
     let primary = state
         .post(
@@ -793,14 +842,21 @@ pub async fn api_play(state: State<'_, Api>, id: i64, ep: u32) -> Result<Value, 
 #[tauri::command]
 pub async fn api_comments(
     state: State<'_, Api>,
-    id: i64,
+    id: String,
     ep: u32,
     page: u32,
     size: u32,
 ) -> Result<Value, String> {
+    if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
+        return Ok(json!({
+            "ep": ep, "items": [],
+            "pagination": { "page": page, "pages": 0, "size": 0, "total": 0 },
+        }));
+    }
+    let numeric: i64 = id.parse().map_err(|_| "视频 id 无效".to_string())?;
     state
         .get(&format!(
-            "/api/videos/{id}/comments?ep={ep}&page={page}&size={size}"
+            "/api/videos/{numeric}/comments?ep={ep}&page={page}&size={size}"
         ))
         .await
 }
@@ -808,35 +864,47 @@ pub async fn api_comments(
 #[tauri::command]
 pub async fn api_comment_send(
     state: State<'_, Api>,
-    id: i64,
+    id: String,
     ep: u32,
     text: String,
     reply_id: Option<i64>,
 ) -> Result<Value, String> {
+    if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
+        return Err("该视频源不支持评论".into());
+    }
+    let numeric: i64 = id.parse().map_err(|_| "视频 id 无效".to_string())?;
     let mut body = json!({ "text": text });
     let path = match reply_id {
         Some(rid) if rid > 0 => {
             body["reply_id"] = json!(rid);
-            format!("/api/videos/{id}/comments")
+            format!("/api/videos/{numeric}/comments")
         }
-        _ => format!("/api/videos/{id}/comments?ep={ep}"),
+        _ => format!("/api/videos/{numeric}/comments?ep={ep}"),
     };
     state.authed("POST", &path, Some(body)).await
 }
 
 #[tauri::command]
-pub async fn api_like(state: State<'_, Api>, id: i64, ep: u32, on: bool) -> Result<Value, String> {
+pub async fn api_like(state: State<'_, Api>, id: String, ep: u32, on: bool) -> Result<Value, String> {
+    if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
+        return Err("该视频源不支持点赞".into());
+    }
+    let numeric: i64 = id.parse().map_err(|_| "视频 id 无效".to_string())?;
     let method = if on { "POST" } else { "DELETE" };
     state
-        .authed(method, &format!("/api/videos/{id}/like?ep={ep}"), None)
+        .authed(method, &format!("/api/videos/{numeric}/like?ep={ep}"), None)
         .await
 }
 
 #[tauri::command]
-pub async fn api_collect(state: State<'_, Api>, id: i64, on: bool) -> Result<Value, String> {
+pub async fn api_collect(state: State<'_, Api>, id: String, on: bool) -> Result<Value, String> {
+    if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
+        return Err("该视频源不支持收藏".into());
+    }
+    let numeric: i64 = id.parse().map_err(|_| "视频 id 无效".to_string())?;
     let method = if on { "POST" } else { "DELETE" };
     state
-        .authed(method, &format!("/api/videos/{id}/collect"), None)
+        .authed(method, &format!("/api/videos/{numeric}/collect"), None)
         .await
 }
 
@@ -846,6 +914,239 @@ pub async fn api_follow(state: State<'_, Api>, uid: i64, on: bool) -> Result<Val
     state
         .authed(method, &format!("/api/users/{uid}/follow"), None)
         .await
+}
+
+/* ───────────────────────── 联网自检（手动运行） ───────────────────────── */
+
+#[cfg(test)]
+mod live_tests {
+    //! 端到端联网自检：走的是**真实 git 上的上游接口**，只在手动 `--ignored` 时跑。
+    //!
+    //! 目的：改动 api 层（尤其是 id 类型、协议分发）之后，能用一条命令确认
+    //! 「列表 → 详情 → 播放地址」这条链在真实服务端上仍然成立。
+    //!
+    //! ```text
+    //! cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored live_hg
+    //! ```
+
+    use super::*;
+
+    /// 分类页 + 缩略图：拉一页分类，再把前几张封面走 media::load_image 解密。
+    ///
+    /// 「分类里看不到缩略图」这类反馈，八成是封面链路（鉴权 URL / AES 解密）断了，
+    /// 而不是列表本身。这个用例把列表与封面一起验。
+    #[tokio::test]
+    #[ignore = "联网测试：请求真实上游，手动用 --ignored 运行"]
+    async fn live_hg_category_and_covers() {
+        let base = crate::net::DEFAULT_BASE;
+        let page = crate::net::edge(
+            base,
+            "GET",
+            "/api/videos/category/ai-duanju?page=1&size=8",
+            None,
+            None,
+        )
+        .await
+        .expect("分类接口");
+        let items = page.get("items").and_then(Value::as_array).expect("items");
+        println!("分类返回 {} 条", items.len());
+        assert!(!items.is_empty(), "分类不应为空");
+
+        let total = page
+            .get("pagination")
+            .and_then(|p| p.get("total"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        println!("pagination.total = {total}");
+
+        let mut ok = 0;
+        for it in items.iter().take(20) {
+            let cover = it.get("cover").and_then(Value::as_str).unwrap_or("");
+            assert!(!cover.is_empty(), "条目必须带 cover");
+            match crate::media::load_image(cover).await {
+                Ok((kind, bytes)) => {
+                    println!("封面 {} → {} / {} 字节", kind, bytes.len(), "");
+                    assert!(kind.starts_with("image/"), "必须解出真实图片类型，实际 {kind}");
+                    assert!(bytes.len() > 1000, "封面不应过小");
+                    ok += 1;
+                }
+                Err(e) => panic!("封面取不到：{e}"),
+            }
+        }
+        assert_eq!(ok, items.iter().take(20).count(), "整页封面都要成功");
+    }
+
+    /// 并发取封面：模拟列表页一屏几十张同时请求。
+    ///
+    /// 这是「分类里只显示一部分缩略图」的复现用例——串行取图一直都能过，
+    /// 真正会挂的是并发。这里 30 张并发，要求全部成功。
+    #[tokio::test]
+    #[ignore = "联网测试：请求真实上游，手动用 --ignored 运行"]
+    async fn live_hg_covers_concurrent() {
+        let base = crate::net::DEFAULT_BASE;
+        let page = crate::net::edge(
+            base,
+            "GET",
+            "/api/videos?page=1&size=30",
+            None,
+            None,
+        )
+        .await
+        .expect("列表接口");
+        let items = page.get("items").and_then(Value::as_array).expect("items");
+        let covers: Vec<String> = items
+            .iter()
+            .filter_map(|it| it.get("cover").and_then(Value::as_str))
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+            .collect();
+        println!("并发取 {} 张封面", covers.len());
+        assert!(covers.len() >= 20, "至少 20 条带封面");
+
+        let started = std::time::Instant::now();
+        let mut handles = Vec::new();
+        for c in covers.clone() {
+            handles.push(tokio::spawn(async move {
+                crate::media::load_image(&c).await.map(|(k, b)| (k, b.len()))
+            }));
+        }
+        let mut ok = 0;
+        let mut bad = Vec::new();
+        for (i, h) in handles.into_iter().enumerate() {
+            match h.await {
+                Ok(Ok((kind, len))) => {
+                    assert!(kind.starts_with("image/"), "第 {i} 张不是图片：{kind}");
+                    assert!(len > 1000, "第 {i} 张过小：{len}");
+                    ok += 1;
+                }
+                Ok(Err(e)) => bad.push(format!("#{i}: {e}")),
+                Err(e) => bad.push(format!("#{i}: join {e}")),
+            }
+        }
+        println!(
+            "成功 {ok}/{}，耗时 {:?}",
+            covers.len(),
+            started.elapsed()
+        );
+        assert!(bad.is_empty(), "并发取图失败：{bad:?}");
+    }
+
+    /// 回归「分类里只显示一部分缩略图」：新上传的封面在原图床上是空对象。
+    ///
+    /// 用最新一页分类（刚发布的条目最集中）逐张取封面，要求**全部**成功。
+    /// 修复前这一页会稳定缺几张（HTTP 200 + Content-Length: 0），修复后靠候选源补齐。
+    #[tokio::test]
+    #[ignore = "联网测试：请求真实上游，手动用 --ignored 运行"]
+    async fn live_hg_fresh_covers_all_resolve() {
+        let base = crate::net::DEFAULT_BASE;
+        let mut checked = 0;
+        let mut recovered = 0;
+        for cate in ["ai-duanju", "ai-manju"] {
+            let page = crate::net::edge(
+                base,
+                "GET",
+                &format!("/api/videos/category/{cate}?page=1&size=20&sort=latest"),
+                None,
+                None,
+            )
+            .await
+            .expect("分类接口");
+            let items = page.get("items").and_then(Value::as_array).expect("items");
+            assert!(!items.is_empty(), "{cate} 不应为空");
+            for it in items {
+                let cover = it.get("cover").and_then(Value::as_str).unwrap_or("");
+                if cover.is_empty() {
+                    continue;
+                }
+                // 先看原图自己能不能取到，用来统计有多少张是靠候选源救回来的
+                let raw_ok = crate::net::fetch_bytes(cover)
+                    .await
+                    .map(|(_, b)| !b.is_empty())
+                    .unwrap_or(false);
+                match crate::media::load_image(cover).await {
+                    Ok((kind, bytes)) => {
+                        assert!(kind.starts_with("image/"), "{cate} 封面类型异常：{kind}");
+                        assert!(bytes.len() > 1000, "{cate} 封面过小：{}", bytes.len());
+                        checked += 1;
+                        if !raw_ok {
+                            recovered += 1;
+                        }
+                    }
+                    Err(e) => panic!("{cate} 封面取不到（{}）：{e}", &cover[..cover.len().min(80)]),
+                }
+            }
+        }
+        println!("{checked} 张封面全部成功，其中 {recovered} 张由候选源救回");
+        assert!(checked >= 30, "至少覆盖 30 张封面，实际 {checked}");
+    }
+
+    /// 黄果 AI：feed → detail → playback，并确认拿到的 m3u8 真的能下载。
+    #[tokio::test]
+    #[ignore = "联网测试：请求真实上游，手动用 --ignored 运行"]
+    async fn live_hg_feed_detail_play() {
+        let base = crate::net::DEFAULT_BASE;
+
+        // 1) 列表：拿一个真实 id（服务端返回数字，命令层签名是 String）
+        let feed = crate::net::edge(base, "GET", "/api/videos?page=1&size=1", None, None)
+            .await
+            .expect("列表接口");
+        let items = feed.get("items").and_then(Value::as_array).expect("items");
+        let first = items.first().expect("至少一条");
+        let id = first.get("id").expect("id 字段");
+        println!("feed 第一条 id = {id}（类型：{}）", if id.is_number() { "数字" } else { "字符串" });
+
+        // 2) 详情
+        let numeric = id.as_i64().expect("黄果 AI 的 id 是数字");
+        let detail = crate::net::edge(base, "GET", &format!("/api/videos/{numeric}"), None, None)
+            .await
+            .expect("详情接口");
+        println!("详情标题 = {}", detail.get("title").and_then(Value::as_str).unwrap_or("?"));
+
+        // 3) 播放：新接口优先，缺失时退回旧接口（与 api_play 的 play_hg 同一逻辑）
+        let mut info = crate::net::edge(
+            base,
+            "POST",
+            &format!("/api/videos/{numeric}/episodes/1/playback"),
+            Some(json!({})),
+            None,
+        )
+        .await
+        .expect("播放接口");
+        normalize_play_info(&mut info);
+        if !has_play_url(&info) {
+            let mut legacy = crate::net::edge(
+                base,
+                "GET",
+                &format!("/api/videos/{numeric}/play?ep=1&page_texts=0"),
+                None,
+                None,
+            )
+            .await
+            .expect("旧播放接口");
+            normalize_play_info(&mut legacy);
+            info = legacy;
+        }
+        let url = info
+            .get("video_url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .expect("必须拿到播放地址");
+        println!("播放地址 = {}", &url[..url.len().min(80)]);
+
+        // 4) 真下载一次播放列表，确认不是死链
+        let (ctype, bytes) = crate::net::fetch_bytes(url).await.expect("取播放列表");
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(16)]).to_string();
+        println!(
+            "播放列表 {} 字节，Content-Type={:?}，开头={:?}",
+            bytes.len(),
+            ctype,
+            head.trim()
+        );
+        assert!(
+            head.starts_with("#EXTM3U"),
+            "取到的应当是 HLS 播放列表，实际开头：{head:?}"
+        );
+    }
 }
 
 /* ───────────────────────── 本地缓存 ───────────────────────── */
@@ -913,10 +1214,34 @@ pub async fn api_post_category(
         .await
 }
 
+/// 当前线路的协议标识与分类清单。
+///
+/// 前端据此决定首页/分类页怎么渲染：
+/// - `hg`：分类写死在前端（AI 短剧 / 漫剧 / 原创）
+/// - `theporny`：分类由后端给（站点自己的 `cvideoCategories`），单片视频
+#[tauri::command]
+pub async fn api_protocol() -> Result<Value, String> {
+    let protocol = crate::lines::current_protocol();
+    Ok(json!({
+        "protocol": protocol.id(),
+        "base": crate::net::base(),
+        "categories": match protocol {
+            crate::lines::Protocol::ThePorny => crate::tp::categories(),
+            crate::lines::Protocol::Hg => json!([]),
+        },
+    }))
+}
+
 /// 相关推荐：`/api/videos/{id}/related` 返回 data.items。
 #[tauri::command]
-pub async fn api_related(state: State<'_, Api>, id: i64) -> Result<Value, String> {
-    state.get(&format!("/api/videos/{id}/related")).await
+pub async fn api_related(state: State<'_, Api>, id: String) -> Result<Value, String> {
+    if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
+        return crate::tp::related(&id).await;
+    }
+    let numeric: i64 = id.parse().map_err(|_| "视频 id 无效".to_string())?;
+    state
+        .get(&format!("/api/videos/{numeric}/related"))
+        .await
 }
 
 /// 关注流：`/api/videos/following`（需登录）。

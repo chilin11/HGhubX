@@ -6,7 +6,9 @@ import { Masonry, RowCard } from "../components/cards";
 import { InplaceSearch } from "../components/InplaceSearch";
 import { Empty, Img } from "../components/ui";
 import { IBack, IChevR, IGlobe, IGrid, ISearch, ITrophy } from "../icons";
+import { capsOf, categoriesOf, useProtocol, useProtocolValue, type ProtocolCategory } from "../protocol";
 
+/** 黄果 AI 的固定频道（带副标题）；thePorny 的分类由后端下发，没有副标题。 */
 export const CHANNELS = [
   { cate: "ai-duanju", name: "AI成人短剧", desc: "高能反转 · 一口气看完" },
   { cate: "ai-manju", name: "AI成人漫剧", desc: "国创漫剧 · 每周更新" },
@@ -16,6 +18,13 @@ export const CHANNELS = [
 /* ================= 分类总览 ================= */
 export default function Category({ wide, active }: { wide: boolean; active: boolean }) {
   const { push, lineEpoch } = useStore();
+  const proto = useProtocol();
+  const caps = capsOf(proto.protocol);
+  /* thePorny 的分类来自后端（站点自己的 cvideoCategories），黄果 AI 用前端写死的三频道 */
+  const channels: { cate: string; name: string; desc: string }[] =
+    proto.protocol === "theporny"
+      ? categoriesOf(proto).map((c: ProtocolCategory) => ({ cate: c.id, name: c.name, desc: "单片视频" }))
+      : CHANNELS.map((c) => ({ cate: c.cate, name: c.name, desc: c.desc }));
   const [rows, setRows] = useState<Record<string, VideoCard[]>>({});
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState<Record<string, boolean>>({});
@@ -64,13 +73,24 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
     }
   }, []);
 
+  /* 让 effect 依赖「频道清单 + 能力」而不是只在 active 变化时跑一次。
+   *
+   * 关键：协议是异步读回来的。首帧 protocol 还是 hg 的兜底值，此时若就锁定
+   * started.current，等 thePorny 的 20 个分类回来后不会被加载 —— 表现就是「分类显示不全」。 */
+  const channelKey = channels.map((c) => c.cate).join(",");
+
   useEffect(() => {
-    // 首次打开分类才加载，避免启动时后台频道请求/封面与首页视频竞争网络。
-    if (!active || started.current) return;
+    if (!active) return;
+    // 浏览型站点（thePorny）不给每个分类拉预览，改成分类清单页，点进去再加载
+    if (!caps.episodes) return;
+    if (started.current) return;
+    // 协议还没就绪就先不锁门，等 channelKey 变了再进来
+    if (!proto.ready) return;
     started.current = true;
-    CHANNELS.forEach(c => { void loadPreview(c.cate); });
-    void loadPreview("posts");
-  }, [active, loadPreview]);
+    channels.forEach(c => { void loadPreview(c.cate); });
+    if (caps.posts) void loadPreview("posts");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, proto.ready, channelKey, caps.posts, caps.episodes, loadPreview]);
 
   /* 切换视频源后：清空旧源的预览，已打开过分类就在新源上全部重新加载 */
   useEffect(() => {
@@ -79,24 +99,70 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
     setPosts([]);
     setErrors({});
     if (!started.current) return;
-    [...CHANNELS.map(c => c.cate), "posts"].forEach(key => {
+    if (!caps.episodes) return;
+    [...channels.map(c => c.cate), ...(caps.posts ? ["posts"] : [])].forEach(key => {
       if (pending.current.has(key)) retryKeys.current.add(key);
       else void loadPreview(key);
     });
-  }, [lineEpoch, loadPreview]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lineEpoch, channelKey, loadPreview]);
+
+  /* 协议未就绪时先不渲染：thePorny 的分类是后端给的，
+     提前按黄果 AI 的三频道画出来会闪一下再变，看起来像「分类显示不全」。 */
+  if (!proto.ready) {
+    return (
+      <div className="absolute inset-0 bg-bg flex items-center justify-center">
+        <div className="w-9 h-9 spinner" />
+      </div>
+    );
+  }
+
+  /* ── 浏览型站点（thePorny）：分类清单，点进去再加载 ──
+     它有 20 个分类，一次性渲染 20 组「预览行」既慢又没意义（单片站点需要的是分类目录）。 */
+  if (!caps.episodes) {
+    return (
+      <div className="absolute inset-0 bg-bg flex flex-col">
+        <div className="shrink-0 px-4 pb-1" style={{ paddingTop: "calc(var(--sat, 0px) + 14px)" }}>
+          <div className="flex items-end gap-2.5">
+            <span className="text-[24px] font-bold text-on leading-none">分类</span>
+            <span className="text-[11px] text-mut pb-0.5">{channels.length} 个分类</span>
+          </div>
+        </div>
+        <div className="flex-1 scroll-y pb-24 pt-2">
+          {channels.map((c, i) => (
+            <button key={c.cate} type="button"
+              onClick={() => push({ kind: "channel", cate: c.cate, name: c.name })}
+              className="w-full flex items-center gap-2.5 px-4 py-3 text-left pressable a-rise"
+              style={{ animationDelay: `${Math.min(i * 25, 250)}ms` }}>
+              <span className="w-[36px] h-[36px] rounded-(--r-sm) tonal flex items-center justify-center shrink-0 text-primary">
+                <IGrid size={18} strokeWidth={1.9} />
+              </span>
+              <span className="flex-1 min-w-0">
+                <span className="block text-[14.5px] font-semibold text-on leading-tight truncate">{c.name}</span>
+              </span>
+              <IChevR size={15} className="text-mut shrink-0" />
+            </button>
+          ))}
+          {!channels.length && (
+            <div className="px-4 py-8 text-center text-[12px] text-dim">这个源没有提供分类</div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="absolute inset-0 bg-bg flex flex-col">
       <div className="shrink-0 px-4 pb-1" style={{ paddingTop: "calc(var(--sat, 0px) + 14px)" }}>
         <div className="flex items-end gap-2.5">
           <span className="text-[24px] font-bold text-on leading-none">分类</span>
-          <span className="text-[11px] text-mut pb-0.5">{CHANNELS.length + 1} 个频道 · 每周持续上新</span>
+          <span className="text-[11px] text-mut pb-0.5">{channels.length + (caps.posts ? 1 : 0)} 个频道 · 每周持续上新</span>
         </div>
       </div>
 
       <div className="flex-1 scroll-y pb-24 pt-2">
         {/* 排行榜入口：只在移动端显示（底部导航没有排行榜，桌面侧栏已有） */}
-        {!wide && (
+        {!wide && caps.ranks && (
           <button onClick={() => push({ kind: "ranks" })}
             className="mx-4 mb-2.5 w-[calc(100%-2rem)] flex items-center gap-3 rounded-(--r-md) bg-s2 p-3.5 text-left pressable elev-1">
             <span className="w-10 h-10 rounded-(--r-sm) bg-pc text-on-pc flex items-center justify-center shrink-0"><ITrophy size={20} /></span>
@@ -108,8 +174,8 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
           </button>
         )}
 
-        {/* 专题 + 标签入口 */}
-        <div className="mx-4 mb-5 grid grid-cols-2 gap-2.5">
+        {/* 专题 + 标签入口（thePorny 没有这两个维度） */}
+        {caps.topics && <div className="mx-4 mb-5 grid grid-cols-2 gap-2.5">
           <button onClick={() => push({ kind: "topics" })}
             className="flex items-center gap-2.5 rounded-(--r-md) bg-s2 p-3 text-left pressable elev-1">
             <span className="w-9 h-9 rounded-(--r-sm) bg-pc text-on-pc flex items-center justify-center shrink-0"><IGrid size={18} /></span>
@@ -128,9 +194,9 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
             </span>
             <IChevR size={14} className="text-mut" />
           </button>
-        </div>
+        </div>}
 
-        {CHANNELS.map((c, ci) => {
+        {channels.map((c, ci) => {
           const list = rows[c.cate] || [];
           return (
             <section key={c.cate} aria-label={c.name} className="mb-5 a-rise" style={{ animationDelay: `${Math.min(ci * 50, 300)}ms` }}>
@@ -158,8 +224,8 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
           );
         })}
 
-        {/* 吃瓜 */}
-        <section aria-label="吃瓜" className="mb-5 a-rise">
+        {/* 吃瓜（thePorny 没有帖子） */}
+        {caps.posts && <section aria-label="吃瓜" className="mb-5 a-rise">
           <button onClick={() => push({ kind: "posts" })}
             className="w-full flex items-center gap-2.5 px-4 mb-2.5 text-left pressable group">
             <span className="w-[36px] h-[36px] rounded-(--r-sm) tonal flex items-center justify-center shrink-0 text-primary">
@@ -188,7 +254,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
             {posts.length > 0 && <MoreCard onOpen={() => push({ kind: "posts" })} />}
             {!posts.length && <PreviewStatus name="吃瓜" loading={loading.posts !== false} error={errors.posts} onRetry={() => void loadPreview("posts")} />}
           </div>
-        </section>
+        </section>}
 
         <div className="px-4 text-center text-[10.5px] text-dim pt-1">— 已展示全部频道 —</div>
       </div>
@@ -235,6 +301,13 @@ const originalSort = (cate: (typeof ORIGINAL_CATES)[number]["value"]) =>
 
 export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: string; onBack: () => void; wide: boolean }) {
   const { push } = useStore();
+  /* 两个源的「排序」语义不同：
+   *  - 黄果 AI：服务端 sort 参数（latest / hot_window / random）
+   *  - thePorny：**分类页没有任何排序**。站点 `/videos?type=` 的 DOM 里
+   *    「最新/最热/排序/热门」出现次数都是 0，带 sort/sortBy/order 参数也照样只发
+   *    `/sevenVideos?page=&type=`。它的「最新/最热」在搜索页，内容池在首页，
+   *    分类页就是个纯列表。 */
+  const isTp = useProtocolValue().protocol === "theporny";
   const [searching, setSearching] = useState(false);
   const [serverSort, setServerSort] = useState<(typeof CHANNEL_SORTS)[number]["value"]>("latest");
   const [originalCate, setOriginalCate] = useState<(typeof ORIGINAL_CATES)[number]["value"]>("all");
@@ -248,16 +321,22 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
   const requestSeq = useRef(0);
   const sentinel = useRef<HTMLDivElement>(null);
 
-  const loadMore = async (reset = false, sortOverride: string = serverSort, originalCateOverride = originalCate) => {
+  const loadMore = async (
+    reset = false,
+    sortOverride: string = serverSort,
+    originalCateOverride = originalCate,
+  ) => {
     const seq = reset ? ++requestSeq.current : requestSeq.current;
     if (!reset && (busy.current || page >= pages)) return;
     busy.current = true;
     setLoading(true);
     try {
       const next = reset ? 1 : page + 1;
-      const res = cate === "original"
-        ? await api.originalVideos(originalCateOverride, next, 20, originalSort(originalCateOverride))
-        : await api.category(cate, next, 20, sortOverride);
+      const res = isTp
+        ? await api.category(cate, next, 20)
+        : cate === "original"
+          ? await api.originalVideos(originalCateOverride, next, 20, originalSort(originalCateOverride))
+          : await api.category(cate, next, 20, sortOverride);
       if (seq !== requestSeq.current) return;
       setPageItems((prev) => {
         const base = reset ? [] : prev;
@@ -328,11 +407,12 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
             ))}
           </div>
         )}
-        {cate !== "original" && (
-          <div className="px-4 pb-3 flex gap-2">
+        {/* 只有黄果 AI 有服务端排序；thePorny 的分类页在站点上就是个纯列表 */}
+        {cate !== "original" && !isTp && (
+          <div className="px-4 pb-3 flex gap-2 scroll-x">
             {CHANNEL_SORTS.map((s) => (
               <button key={s.value} onClick={() => changeServerSort(s.value)}
-                className={`px-4 h-8 rounded-(--r-ctl) text-[12px] font-semibold pressable ${serverSort === s.value ? "tonal text-on-sec" : "bg-s3 text-mut"}`}
+                className={`shrink-0 px-4 h-8 rounded-(--r-ctl) text-[12px] font-semibold pressable ${serverSort === s.value ? "tonal text-on-sec" : "bg-s3 text-mut"}`}
                 style={serverSort === s.value ? { background: "var(--p-sec)", color: "var(--p-primary)" } : undefined}>{s.label}</button>
             ))}
           </div>

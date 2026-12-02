@@ -55,6 +55,15 @@ fn cache_put<V: Clone>(map: &Mutex<HashMap<String, V>>, key: String, val: V, max
     m.insert(key, val);
 }
 
+/* ───────────────────────── 图片并发闸门 ─────────────────────────
+ *
+ * 列表页一屏会有几十张封面同时请求本地 /img，每张都要 上游下载 + AES 解密。
+ * 不限并发时上游 CDN 会限速/断连，表现为「只有一部分缩略图能出来」。
+ * 这里用信号量把并发压到 6，并配合前端重试。
+ */
+static IMG_SLOTS: Lazy<tokio::sync::Semaphore> =
+    Lazy::new(|| tokio::sync::Semaphore::new(6));
+
 /* ───────────────────────── AES ───────────────────────── */
 
 fn aes_cbc_decrypt(data: &[u8]) -> Option<Vec<u8>> {
@@ -107,23 +116,112 @@ fn image_kind(buf: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// 取封面：命中缓存直接返回，否则下载并按需解密。
-pub async fn load_image(url: &str) -> Result<(String, Arc<Vec<u8>>), String> {
-    if let Some(hit) = IMG_CACHE.lock().unwrap().get(url).cloned() {
-        let kind = image_kind(&hit).unwrap_or("image/jpeg");
-        return Ok((kind.to_string(), hit));
+/* ───────────────────────── 封面：WebP 候选源 ─────────────────────────
+ *
+ * 站点每张封面有两个地址（见 `/cdn-config.js` 下发的 `cdn.webp`）：
+ *   - 原图：`https://pic.qnlycc.cn/upload_01/.../x.jpeg?auth_key=...`
+ *   - 候选：`https://new2.qnlycc.cn/upload_01/.../x.jpeg.webp`（保留扩展名、不带 query）
+ *
+ * 刚上传的图在 pic 上经常命中一个**空的边缘缓存**：HTTP 200 + `Content-Length: 0`
+ * + `X-Cache-Lookup: Cache Hit`。状态码是成功的，解密必然失败，界面表现就是
+ * 「分类里只显示一部分缩略图」——而且重试同一地址永远是空的。候选源同一时刻是完整的。
+ * 站点自己的 `crypto-image` 加载器也是这么兜的（`webpUrl` → 失败再回原图）。
+ */
+const WEBP_BASE: &str = "https://new2.qnlycc.cn";
+/// 候选规则只对站点自己的图床生效（`crypto-image-rules.js` 的 `webp.hosts`）。
+const WEBP_HOSTS: [&str; 5] = [
+    "pic.qnlycc.cn",
+    "new.qnlycc.cn",
+    "image.qnlycc.cn",
+    "pic.aluxvl.cn",
+    "huangguoai.com",
+];
+
+/// 原图地址 → WebP 候选地址；不满足站点规则时返回 `None`。
+///
+/// 与站点 `crypto-image-rules.js::webpUrl` 逐条对齐：换 host 为候选源、
+/// pathname 追加 `.webp`、丢掉 query；`/static/` 前缀与非图片扩展名不换。
+fn webp_candidate(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !WEBP_HOSTS.contains(&host.as_str()) {
+        return None;
+    }
+    let path = parsed.path();
+    let lower = path.to_ascii_lowercase();
+    if !(lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".bmp"))
+    {
+        return None;
+    }
+    if path.starts_with("/static/") {
+        return None;
+    }
+    Some(format!("{WEBP_BASE}{path}.webp"))
+}
+
+/// 下载并解一张封面。空响应必须当失败——否则那张图会永久留白。
+async fn fetch_cover(url: &str) -> Result<(String, Vec<u8>), String> {
     let (_, bytes) = fetch_bytes(url).await?;
+    if bytes.is_empty() {
+        return Err("封面返回空内容（上游边缘缓存空对象）".to_string());
+    }
     let plain = if image_kind(&bytes).is_some() {
         bytes
     } else {
         let dec = aes_cbc_decrypt(&bytes).ok_or_else(|| "封面解密失败".to_string())?;
         strip_padding(dec)
     };
-    let kind = image_kind(&plain).unwrap_or("image/jpeg").to_string();
-    let arc = Arc::new(plain);
-    cache_put(&IMG_CACHE, url.to_string(), arc.clone(), IMG_CACHE_MAX);
-    Ok((kind, arc))
+    let kind = image_kind(&plain).ok_or_else(|| "封面解密后不是图片".to_string())?;
+    Ok((kind.to_string(), plain))
+}
+
+/// 取封面：命中缓存直接返回，否则下载并按需解密。
+///
+/// 先试原图，失败再试 WebP 候选源（顺序与站点一致：能用原图就不多下一份）。
+pub async fn load_image(url: &str) -> Result<(String, Arc<Vec<u8>>), String> {
+    if let Some(hit) = IMG_CACHE.lock().unwrap().get(url).cloned() {
+        let kind = image_kind(&hit).unwrap_or("image/jpeg");
+        return Ok((kind.to_string(), hit));
+    }
+    // 并发闸门：拿到许可才去下载，避免一屏几十张同时打上游
+    let _permit = IMG_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| "图片队列已关闭".to_string())?;
+
+    let mut targets = vec![url.to_string()];
+    if let Some(candidate) = webp_candidate(url) {
+        targets.push(candidate);
+    }
+
+    // 每个地址重试一次：CDN 偶发 5xx / 连接重置很常见，不值得让一张封面永久变灰
+    let mut last_err = String::from("封面下载失败");
+    for target in &targets {
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            match fetch_cover(target).await {
+                Ok((kind, plain)) => {
+                    let arc = Arc::new(plain);
+                    // 缓存键始终用原图地址：同一张图无论走的哪个源，前端都只请求一次
+                    cache_put(&IMG_CACHE, url.to_string(), arc.clone(), IMG_CACHE_MAX);
+                    return Ok((kind, arc));
+                }
+                Err(e) => last_err = e,
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /* ───────────────────────── HLS ───────────────────────── */
@@ -519,6 +617,50 @@ mod tests {
         println!("segment status={} len={}", seg.status(), seg.body().len());
         assert_eq!(seg.status(), 200);
         assert!(seg.body().len() > 1000);
+    }
+
+    /// WebP 候选源规则必须与站点 `crypto-image-rules.js` 完全一致。
+    #[test]
+    fn webp_candidate_follows_site_rules() {
+        let pic = "https://pic.qnlycc.cn/upload_01/upload/20261201/2026120121401082619.jpeg?auth_key=1796183573-0-0-93653d969ab2ff4e5148b67a363c40ff";
+        assert_eq!(
+            webp_candidate(pic).as_deref(),
+            Some("https://new2.qnlycc.cn/upload_01/upload/20261201/2026120121401082619.jpeg.webp"),
+            "原图应换成候选源 + pathname.webp，且不带 query"
+        );
+        // hosts 白名单内的其它图床同样换源
+        for host in WEBP_HOSTS {
+            let url = format!("https://{host}/upload_01/x/2026010100000000001.png?auth_key=1-0-0-x");
+            assert_eq!(
+                webp_candidate(&url).as_deref(),
+                Some("https://new2.qnlycc.cn/upload_01/x/2026010100000000001.png.webp"),
+                "{host} 应换源"
+            );
+        }
+        // 不在白名单 / 非图片扩展名 / /static/ 前缀一律不换（保持原图）
+        for url in [
+            "https://evil.example/a.jpeg",
+            "https://pic.qnlycc.cn/upload_01/x/a.ts",
+            "https://pic.qnlycc.cn/static/a.jpeg",
+            "https://pic.qnlycc.cn/upload_01/x/a.webp",
+            "not-a-url",
+        ] {
+            assert!(webp_candidate(url).is_none(), "不应换源：{url}");
+        }
+    }
+
+    /// 空响应（HTTP 200 + Content-Length: 0）必须当失败，而不是当成一张 0 字节的图。
+    ///
+    /// 这是「分类里只显示一部分缩略图」的直接成因：新上传的封面在 pic 上命中空的
+    /// 边缘缓存，状态码 200，解密必然失败；换候选源同一时刻是完整的。
+    #[test]
+    fn empty_cover_body_is_a_failure_not_an_image() {
+        assert!(image_kind(&[]).is_none());
+        // 空 body 会被 fetch_cover 判为失败——这里直接验证判定依据
+        assert!(image_kind(&[]).is_none(), "0 字节不能被当成图片");
+        assert!(image_kind(b"\x00\x00\x00\x00").is_none());
+        // 真图片仍然要认得出
+        assert_eq!(image_kind(&[0xFF, 0xD8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), Some("image/jpeg"));
     }
 
     /// 离线回归：不再依赖带 auth_key 时效的真实上游地址（旧地址已过期，会 403）。

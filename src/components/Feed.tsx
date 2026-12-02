@@ -19,9 +19,10 @@ import {
   ILink, IList, ILockF, INext, IPauseF, IPlayF, ISearch, IStar, IStarF, IVertSwap, IVol, IVolMute,
 } from "../icons";
 import "../playback-redesign.css";
+import { useCaps } from "../protocol";
 
 type Props = {
-  videoIds: number[];
+  videoIds: string[];
   startIndex?: number;
   title?: string;
   mode: "home" | "context";
@@ -55,12 +56,12 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const boxRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<VideoHandle>(null);
   const [index, setIndex] = useState(startIndex);
-  const [epMap, setEpMap] = useState<Record<number, number>>(() => (startEp ? { [videoIds[startIndex]]: startEp } : {}));
-  const [details, setDetails] = useState<Record<number, Detail>>({});
+  const [epMap, setEpMap] = useState<Record<string, number>>(() => (startEp ? { [videoIds[startIndex]]: startEp } : {}));
+  const [details, setDetails] = useState<Record<string, Detail>>({});
   const [playUrls, setPlayUrls] = useState<Record<string, string>>({});
   const [hevcUrls, setHevcUrls] = useState<Record<string, string>>({});
-  const [cards, setCards] = useState<Record<number, VideoCard>>({});
-  const [posts, setPosts] = useState<Record<number, Post>>({});
+  const [cards, setCards] = useState<Record<string, VideoCard>>({});
+  const [posts, setPosts] = useState<Record<string, Post>>({});
   const [related, setRelated] = useState<VideoCard[]>([]);
 
   const [time, setTime] = useState(0);
@@ -79,10 +80,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     startTime && startTime > 1 ? { key: `${videoIds[startIndex]}:${startEp || 1}`, t: startTime } : null,
   );
   /* 观看进度：onTime 里节流写回 store，卸载时再兜一次 */
-  const liveRef = useRef({ id: 0, ep: 1, dur: 0, t: 0 });
+  const liveRef = useRef<{ id: string; ep: number; dur: number; t: number }>({ id: "", ep: 1, dur: 0, t: 0 });
   const lastSaveRef = useRef(0);
   const theater = store.theater;
   const setTheater = store.setTheater;
+  /* 站点协议：thePorny 是单片视频（恒 1 集），不显示选集/切集入口。
+     走 Context 只读订阅，避免播放器内部多一次状态更新（会把 hls 实例重建）。 */
+  const caps = useCaps();
   const fs = store.fs;
   const clean = store.clean;
   const setClean = store.setClean;
@@ -280,7 +284,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   /* —— 统一上下切换规则 resolveStep：移动上下划、桌面 ↑↓、右侧箭头、滚轮、「下一个」都只走这里 ——
      切集模式：选集未返回 → 留在当前（「选集加载中…」）；有多集 → 按 ep_num 升序找相邻集，到头再切剧；
      只有 0–1 集或详情失败 → 按视频切换。移动端全屏内只切集，永不切到其他视频。 */
-  const [detailErr, setDetailErr] = useState<Record<number, boolean>>({});
+  const [detailErr, setDetailErr] = useState<Record<string, boolean>>({});
   const [detailNonce, setDetailNonce] = useState(0);
   const retryDetail = () => { setDetailErr((m) => ({ ...m, [curId]: false })); setDetailNonce((n) => n + 1); };
   const epStatus: "loading" | "error" | "ok" = detail ? "ok" : detailErr[curId] ? "error" : "loading";
@@ -311,7 +315,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     if (next < 0 || next >= videoIds.length) return { kind: "edge", msg: "" };
     return { kind: "video", index: next };
   };
-  const detailFailToast = useRef(new Set<number>());
+  const detailFailToast = useRef(new Set<string>());
   const stepDir = (dir: 1 | -1, fromGesture = false): boolean => {
     const st = resolveStep(dir);
     if (st.kind === "wait") { toast("选集加载中…", "info"); return false; }
@@ -382,7 +386,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     let alive = true;
     [videoIds[index], videoIds[index + 1], videoIds[index - 1]].filter(Boolean).forEach((id) => {
       if (posts[id]) return;
-      api.post(id).then((p) => { if (alive) setPosts((m) => ({ ...m, [id]: p })); }).catch(() => {});
+      api.post(Number(id)).then((p) => { if (alive) setPosts((m) => ({ ...m, [id]: p })); }).catch(() => {});
     });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1022,14 +1026,14 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     const on = toggleLikeLocal(curId);
     setHeartBurst((n) => n + 1);
     toast(on ? "已加入喜欢" : "已取消喜欢", on ? "heart" : "info");
-    if (requireLogin()) { if (kind === "post") api.postLike(curId, on).catch(() => {}); else api.like(curId, curEp, on).catch(() => {}); }
+    if (requireLogin()) { if (kind === "post") api.postLike(Number(curId), on).catch(() => {}); else api.like(curId, curEp, on).catch(() => {}); }
   };
 
   const onFav = () => {
     if (!curId) return;
     const on = toggleFavLocal(curId);
     toast(on ? "已收藏" : "已取消收藏", on ? "star" : "info");
-    if (requireLogin()) { if (kind === "post") api.postCollect(curId, on).catch(() => {}); else api.collect(curId, on).catch(() => {}); }
+    if (requireLogin()) { if (kind === "post") api.postCollect(Number(curId), on).catch(() => {}); else api.collect(curId, on).catch(() => {}); }
   };
 
   const onFollow = () => {
@@ -1226,20 +1230,24 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       <span className="text-[10.5px] text-white/90 tabular-nums">{fmt(likeCount)}</span>
                     </button>
 
-                    <button onClick={() => setPanel("comments")} className="flex flex-col items-center gap-1 pressable">
-                      <ICommentF size={27} className="text-white tsh" />
-                      <span className="text-[10.5px] text-white/90 tabular-nums">{fmt(meta.comment)}</span>
-                    </button>
+                    {caps.comments && (
+                      <button onClick={() => setPanel("comments")} className="flex flex-col items-center gap-1 pressable">
+                        <ICommentF size={27} className="text-white tsh" />
+                        <span className="text-[10.5px] text-white/90 tabular-nums">{fmt(meta.comment)}</span>
+                      </button>
+                    )}
 
                     <button onClick={onFav} className="flex flex-col items-center gap-1 pressable" aria-pressed={isFav(curId)}>
                       {isFav(curId) ? <IStarF size={27} className="hg-gold" /> : <IStar size={27} className="hg-ink hg-ov-shadow" />}
                       <span className="text-[10.5px] text-white/90 tabular-nums">{fmt(meta.collect)}</span>
                     </button>
 
-                    <button onClick={() => setPanel("episodes")} className="flex flex-col items-center gap-1 pressable">
-                      <IList size={26} className="text-white tsh" />
-                      <span className="text-[10.5px] text-white/90">选集</span>
-                    </button>
+                    {caps.episodes && (
+                      <button onClick={() => setPanel("episodes")} className="flex flex-col items-center gap-1 pressable">
+                        <IList size={26} className="text-white tsh" />
+                        <span className="text-[10.5px] text-white/90">选集</span>
+                      </button>
+                    )}
                   </>
                 )}
 
@@ -1255,7 +1263,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
               <div className="desktop-video-meta">
                 <div className="flex items-center gap-2">
                   <span className="text-[15px] font-bold text-white tsh truncate">@{meta.author}</span>
-                  {episodes.length > 0 && (
+                  {caps.episodes && episodes.length > 0 && (
                     <span className="shrink-0 px-1.5 py-px rounded-md text-[10px] font-bold text-white"
                       style={{ background: "rgba(255,255,255,.16)" }}>
                       第 {curEp}/{episodes.length} 集
@@ -1309,10 +1317,12 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       {isFav(curId) ? <IStarF size={28} className="hg-gold" /> : <IStar size={28} />}
                       <span>{meta.collect ? fmt(meta.collect) : "收藏"}</span>
                     </button>
-                    <button type="button" onClick={() => setPanel("comments")} className="pb-rail-btn" aria-label="评论">
-                      <ICommentF size={27} />
-                      <span>{meta.comment ? fmt(meta.comment) : "评论"}</span>
-                    </button>
+                    {caps.comments && (
+                      <button type="button" onClick={() => setPanel("comments")} className="pb-rail-btn" aria-label="评论">
+                        <ICommentF size={27} />
+                        <span>{meta.comment ? fmt(meta.comment) : "评论"}</span>
+                      </button>
+                    )}
                     <button type="button" onClick={() => enterFs(isLandscapeCurrent())} className="pb-rail-btn" aria-label="全屏">
                       <IExpand size={26} />
                       <span>全屏</span>
@@ -1337,7 +1347,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                         ) : <span>详情</span>}
                         <IChevR size={12} />
                       </button>
-                      {episodes.length > 1 && (
+                      {caps.episodes && episodes.length > 1 && (
                         <button type="button" onClick={toggleSwipe} className="pb-chip pb-swipe"
                           aria-pressed={swipeEp} aria-label="上下划切集开关">
                           <IVertSwap size={15} />
@@ -1449,9 +1459,10 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
           nextDisabled={adjEp(1) === undefined && index >= videoIds.length - 1}
           nextTitle={adjEp(1) !== undefined ? "下一集 E" : "下一部 ↓"}
           swipeEp={swipeEp}
-          onToggleSwipe={toggleSwipe}
+          /* 单片视频源（thePorny）没有「集」，切集与选集控件都不给 */
+          onToggleSwipe={caps.episodes ? toggleSwipe : undefined}
           episodeLabel={multiEp ? `第 ${curEp} / ${epTotal} 集` : undefined}
-          onEpisodes={() => setPanel("episodes")}
+          onEpisodes={caps.episodes ? () => setPanel("episodes") : undefined}
           onToggle={() => videoRef.current?.toggle()}
           onSeek={(t, source) => { videoRef.current?.seek(t, source); setTime(t); }}
           onSeekInteraction={(phase, input, target, pointerTarget) => videoRef.current?.trace(`seek.input.${phase}`, { input, target, pointer_target: pointerTarget })}
@@ -1622,8 +1633,11 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
               {/* 双栏抽屉：详情 / 选集 */}
               <div className="shrink-0 flex items-center gap-2 px-4 pb-2">
                 <div className="flex flex-1 bg-s3 rounded-(--r-ctl) p-1">
-                  {([["detail", "详情"], ["episodes", "选集"]] as const).map(([k, l]) => (
-                    <button key={k} onClick={() => setPanel(k)}
+                  {(caps.episodes
+                    ? ([["detail", "详情"], ["episodes", "选集"]] as const)
+                    : ([["detail", "详情"]] as const)
+                  ).map(([k, l]) => (
+                    <button key={k} onClick={() => setPanel(k as "detail" | "episodes")}
                       className={`flex-1 h-8 rounded-(--r-ctl) text-[12px] font-semibold pressable ${panel === k ? "text-on-sec" : "text-mut"}`}
                       style={panel === k ? { background: "var(--p-sec)", color: "var(--p-primary)" } : undefined}>{l}</button>
                   ))}

@@ -15,7 +15,7 @@ export default function Profile({ wide }: { wide: boolean }) {
 
   const ids = tab === "fav" ? favs : history.map((h) => h.id);
   /** 观看记录里这条的进度（收藏页没有） */
-  const progressOf = (id: number) => (tab === "history" ? history.find((h) => h.id === id) : undefined);
+  const progressOf = (id: string) => (tab === "history" ? history.find((h) => h.id === id) : undefined);
 
   useEffect(() => {
     let alive = true;
