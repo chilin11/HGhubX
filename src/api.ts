@@ -56,6 +56,8 @@ export const logLine = (msg: string) => invoke("debug_log", { msg }).catch(() =>
 
 /** 网络类失败的样子：没有 HTTP 状态码，纯链路层（DNS / 连接 / 超时 / TLS） */
 const NET_FAIL = /dns|timed? ?out|timeout|connection|refused|reset|unreachable|broken pipe|tls|ssl|handshake|证书|网络|连接/i;
+/** 被站点限制 / 拦截：重试只会把封禁越拖越长，必须让用户等或换网络。 */
+const RATE_LIMITED = /临时限制|被站点拦截|blocked|秒后再试/i;
 /** 只读命令：链路抖动时可以安全重试一次；写操作绝不重试（避免重复提交） */
 const READ_ONLY = new Set([
   "api_me", "api_feed", "api_original_videos", "api_category", "api_rank", "api_search",
@@ -75,6 +77,7 @@ export const failMessage = (msg: string, status?: string) => {
   if (status === "503") return "服务器暂时不可用（HTTP 503），可稍后重试或切换视频源";
   if (status && status.startsWith("5")) return `服务器出错（HTTP ${status}），可稍后重试或切换视频源`;
   if (status) return `服务器请求失败（HTTP ${status}），请稍后重试或切换视频源`;
+  if (RATE_LIMITED.test(msg)) return msg.length > 120 ? `${msg.slice(0, 120)}…` : msg;
   if (NET_FAIL.test(msg)) return "网络连接失败，请检查网络或切换视频源";
   return msg.length > 140 ? `${msg.slice(0, 140)}…` : msg;
 };
@@ -88,7 +91,8 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   } catch (e) {
     const msg = typeof e === "string" ? e : "请求失败，请检查网络";
     const status = /^HTTP (\d{3})\b/.exec(msg)?.[1];
-    const networkish = !status && NET_FAIL.test(msg);
+    // 被限制时不算「可重试的网络抖动」：它需要冷却，重试反而加重
+    const networkish = !status && NET_FAIL.test(msg) && !RATE_LIMITED.test(msg);
     // 落盘完整错误链（dns error / connection refused / 证书错误…），toast 只显示截断版
     logLine(`[api] ${cmd} → ${msg}`);
     tracePlayback("api.fail", { cmd, err: msg, status: status ?? null, networkish });

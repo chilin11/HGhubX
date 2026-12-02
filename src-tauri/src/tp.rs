@@ -26,7 +26,9 @@
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use once_cell::sync::Lazy;
+use std::path::PathBuf;
+use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
@@ -117,18 +119,26 @@ pub fn decode_body(text: &str) -> Result<Value, String> {
 
 /* ───────────────────────── 请求 ───────────────────────── */
 
-/// 站点 `Worker.tryToVerifyOrAddUuid` 生成的设备号：`U` + `YYYYMMDDHHMMSS` + 4 位随机数。
-fn new_uuid() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+/// 设备号文件（与 line.json 同目录）。
+static UUID_FILE: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
+/// 进程内缓存的设备号。首次取用时生成并落盘，之后永远复用同一个。
+static UUID: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
+
+/// 生成一个站点格式的设备号：`U` + `YYYYMMDDHHMMSS` + 4 位随机数。
+fn mint_uuid() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // 秒级时间戳转 UTC 的 YYYYMMDDHHMMSS，避免引入 chrono 依赖
     let days = secs / 86_400;
     let rem = secs % 86_400;
     let (y, m, d) = civil_from_days(days as i64);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed) % 9000;
+    // 用纳秒低位当随机源，避免再引一个 rand 依赖
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let n = 1000 + (nanos % 9000);
     format!(
         "U{:04}{:02}{:02}{:02}{:02}{:02}{:04}",
         y,
@@ -137,8 +147,61 @@ fn new_uuid() -> String {
         rem / 3600,
         (rem % 3600) / 60,
         rem % 60,
-        1000 + n
+        n
     )
+}
+
+fn uuid_file_path() -> Option<PathBuf> {
+    UUID_FILE.read().ok().and_then(|p| p.clone())
+}
+
+/// 绑定设备号存储目录（与线路文件同目录，在 `net::bind_base` 之后调用）。
+pub fn bind_uuid(dir: &std::path::Path) {
+    let path = dir.join("device.json");
+    let restored = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("uuid").and_then(Value::as_str).map(str::to_string))
+        .filter(|u| u.starts_with("U20") && u.len() >= 16);
+    if let Ok(mut cur) = UUID.write() {
+        *cur = restored;
+    }
+    if let Ok(mut f) = UUID_FILE.write() {
+        *f = Some(path);
+    }
+}
+
+/// 当前设备号：**全进程固定一个**，首次调用时生成并落盘。
+///
+/// 站点自己就是这么做的（`tryToVerifyOrAddUuid` 写 `localStorage.uu1d` 一次，
+/// 之后 `buildJsRequest` 每次从 localStorage 读同一个值）。之前我们每次请求都换
+/// 新设备号，站点风控会把它看成「同一 IP 上大量陌生设备」，跑一会儿就开始拒绝，
+/// 表现正是「用一阵子就连不上，换个网（换 IP）又好了」。
+fn device_uuid() -> String {
+    // 快路径：绝大多数请求直接命中缓存
+    if let Some(u) = UUID.read().ok().and_then(|u| u.clone()) {
+        return u;
+    }
+    // 慢路径：**先拿写锁再判空**。先读后写会在并发下各生成一个新号
+    // （测试 `device_uuid_is_stable_across_requests` 就是这么抓到的）。
+    let mut slot = match UUID.write() {
+        Ok(s) => s,
+        // 锁中毒也不能让请求发不出去：退回一个临时值，绝不 panic
+        Err(_) => return mint_uuid(),
+    };
+    if let Some(u) = slot.as_ref() {
+        return u.clone();
+    }
+    let minted = mint_uuid();
+    if let Some(path) = uuid_file_path() {
+        let tmp = path.with_extension("json.tmp");
+        // 落盘失败不影响本次请求，下次启动会重新生成一个
+        if std::fs::write(&tmp, json!({ "v": 1, "uuid": minted }).to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    *slot = Some(minted.clone());
+    minted
 }
 
 /// 天数（1970-01-01 起）→ 公历年月日。Howard Hinnant 的 `civil_from_days`。
@@ -162,7 +225,7 @@ pub fn build_body(app: &str, path: &str, extra: Value) -> Value {
         "app": app,
         "isStandalone": false,
         "theLink": "novaluenull",
-        "uuid": new_uuid(),
+        "uuid": device_uuid(),
         "url": path,
         "version": VERSION,
     });
@@ -175,23 +238,128 @@ pub fn build_body(app: &str, path: &str, extra: Value) -> Value {
 }
 
 /// 业务请求结果：解出来的 JSON + 耗时（命中的镜像写进 playback_log）。
+#[derive(Debug)]
 pub struct Reply {
     pub data: Value,
     pub ms: u64,
 }
 
-/// 发一次 `/js`。按 [`API_HOSTS`] 顺序回退；全部失败时返回最有信息量的那条错误。
+/// 上一次成功的镜像。后续请求优先复用它。
+///
+/// 站点自己也这么干：`buildJsRequest` 按 localStorage 里的 `latency_*` 挑最快的一条，
+/// 之后一直用。我们之前**每个请求都从第一条镜像重新开始**，一旦第一条不通就要
+/// 7 条镜像 × 3 种解析 = 21 次失败尝试才轮到能用的那条，这些失败同样计入站点风控，
+/// 越用越容易被封——这也是「用一阵子就断」的放大器。
+static STICKY_HOST: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
+
+/// 按「上次成功的那条优先」排序镜像。
+fn host_order() -> Vec<&'static str> {
+    let sticky = STICKY_HOST.read().ok().and_then(|h| h.clone());
+    let mut hosts: Vec<&'static str> = API_HOSTS.to_vec();
+    if let Some(s) = sticky {
+        if let Some(pos) = hosts.iter().position(|h| *h == s) {
+            hosts.swap(0, pos);
+        }
+    }
+    hosts
+}
+
+/// 被站点 WAF 拦（403 blocked）后的冷却截止时间。
+///
+/// 站点把 403 blocked 视为「这个 IP 可疑」，而且站点自己会往 `/banned` 再报一次。
+/// 我们如果在冷却期内继续猛打，只会把封禁时间越拖越长——用户看到的正是
+/// 「用一阵子就断」。所以命中 blocked 后先静默一段时间，直接返回明确错误，
+/// 不再发任何请求。
+static BLOCKED_UNTIL: Lazy<RwLock<Option<Instant>>> = Lazy::new(|| RwLock::new(None));
+
+/// 403 blocked 后的冷却时长。
+const BLOCKED_COOLDOWN: Duration = Duration::from_secs(90);
+
+fn blocked_remaining() -> Option<Duration> {
+    let until = BLOCKED_UNTIL.read().ok().and_then(|u| *u)?;
+    let now = Instant::now();
+    if until > now {
+        Some(until - now)
+    } else {
+        None
+    }
+}
+
+fn mark_blocked() {
+    if let Ok(mut cur) = BLOCKED_UNTIL.write() {
+        *cur = Some(Instant::now() + BLOCKED_COOLDOWN);
+    }
+}
+
+fn clear_blocked() {
+    if let Ok(mut cur) = BLOCKED_UNTIL.write() {
+        *cur = None;
+    }
+}
+
+/// 上次成功的解析模式。默认 Pinned（抗污染），失败过就记住能用的那条。
+static STICKY_DNS: Lazy<RwLock<Option<u8>>> = Lazy::new(|| RwLock::new(None));
+
+fn mode_index(mode: crate::net::DnsMode) -> u8 {
+    match mode {
+        crate::net::DnsMode::Pinned => 0,
+        crate::net::DnsMode::PublicDns => 1,
+        crate::net::DnsMode::System => 2,
+    }
+}
+
+fn index_mode(i: u8) -> crate::net::DnsMode {
+    match i {
+        1 => crate::net::DnsMode::PublicDns,
+        2 => crate::net::DnsMode::System,
+        _ => crate::net::DnsMode::Pinned,
+    }
+}
+
+/// 解析模式按「上次成功的优先」排序。
+fn dns_mode_order() -> [crate::net::DnsMode; 3] {
+    let sticky = STICKY_DNS.read().ok().and_then(|m| *m).unwrap_or(0);
+    let mut order = [0u8, 1, 2];
+    if let Some(pos) = order.iter().position(|i| *i == sticky) {
+        order.swap(0, pos);
+    }
+    [index_mode(order[0]), index_mode(order[1]), index_mode(order[2])]
+}
+
+/// 记住一条可用解析模式。
+fn remember_dns_mode(mode: crate::net::DnsMode) {
+    let idx = mode_index(mode);
+    if let Ok(mut cur) = STICKY_DNS.write() {
+        *cur = Some(idx);
+    }
+}
+
+/// 记住一条可用镜像。
+fn remember_host(host: &'static str) {
+    if let Ok(mut cur) = STICKY_HOST.write() {
+        *cur = Some(host.to_string());
+    }
+}
+
+/// 发一次 `/js`。按 [`host_order`]（上次成功的优先）回退；全部失败时返回最有信息量的错误。
 ///
 /// 这里的 403 有两种含义，前端要能区分：
 /// - `{"blocked":true}` → 出口 IP 被站点 WAF 拦，换镜像也没用，属于**环境**问题；
 /// - 其它 403 → 单条镜像的鉴权/风控，换镜像可能成功。
 pub async fn post_js(app: &str, path: &str, extra: Value) -> Result<Reply, String> {
+    // 冷却期内不再发任何请求：越打封得越久
+    if let Some(left) = blocked_remaining() {
+        return Err(format!(
+            "当前网络出口被站点临时限制，请 {} 秒后再试（或更换网络）",
+            left.as_secs().max(1)
+        ));
+    }
     let body = build_body(app, path, extra);
     let mut last_err = String::from("所有镜像都不可用");
     let mut blocked = 0usize;
     let mut detail: Vec<String> = Vec::new();
 
-    for host in API_HOSTS {
+    for host in host_order() {
         let started = Instant::now();
         let url = format!("{host}/js");
         let payload = body.clone();
@@ -201,12 +369,12 @@ pub async fn post_js(app: &str, path: &str, extra: Value) -> Result<Reply, Strin
         //   1. Pinned     —— 默认：固定解析、可校验 IP，抗 DNS 污染
         //   2. PublicDns  —— 系统 DNS 被污染/失败时，用内置 DoH 重新解析
         //   3. System     —— 代理软件工作在 TUN/透明模式时，固定 IP 会绕过隧道而连不上
+        //
+        // 顺序按「上次成功的模式优先」：否则每次请求都先吃一轮必然失败的解析，
+        // 失败请求同样计入站点风控，越用越容易被封。
         let mut res = Err(String::new());
-        for mode in [
-            crate::net::DnsMode::Pinned,
-            crate::net::DnsMode::PublicDns,
-            crate::net::DnsMode::System,
-        ] {
+        let mut mode_used = None;
+        for mode in dns_mode_order() {
             res = crate::net::post_json_mode(
                 &url,
                 payload.clone(),
@@ -219,15 +387,26 @@ pub async fn post_js(app: &str, path: &str, extra: Value) -> Result<Reply, Strin
             )
             .await;
             if res.is_ok() {
+                mode_used = Some(mode);
                 break;
             }
+        }
+        if let Some(mode) = mode_used {
+            remember_dns_mode(mode);
         }
         match res {
             Ok((status, text)) => {
                 if status == 403 {
                     if text.contains("\"blocked\"") {
                         blocked += 1;
-                        last_err = "当前网络出口被站点拦截（HTTP 403 blocked），请更换网络后重试".into();
+                        // 同一出口 IP，换镜像也一样被拦：记冷却并立刻停止重试
+                        mark_blocked();
+                        last_err = format!(
+                            "当前网络出口被站点拦截（HTTP 403 blocked），已暂停 {} 秒，请更换网络或稍后再试",
+                            BLOCKED_COOLDOWN.as_secs()
+                        );
+                        detail.push(format!("{host} → blocked"));
+                        break;
                     } else {
                         last_err = format!("镜像 {host} 拒绝访问（HTTP 403）");
                     }
@@ -241,6 +420,8 @@ pub async fn post_js(app: &str, path: &str, extra: Value) -> Result<Reply, Strin
                 }
                 match decode_body(&text) {
                     Ok(data) => {
+                        remember_host(host);
+                        clear_blocked();
                         let ms = started.elapsed().as_millis() as u64;
                         crate::playback_log::record(
                             "tp.reply",
@@ -659,6 +840,9 @@ fn safe_segment(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// 设备号是进程级全局状态，涉及它的用例必须串行。
+    static UUID_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     use super::*;
 
     /// 真实线上样本（`POST /va` 的响应），用来锁死 KDF 与信封格式。
@@ -704,6 +888,142 @@ mod tests {
 
         // 关键词原样保留
         assert_eq!(search_body("巨乳 合集", 1, None, None)["keywords"], "巨乳 合集");
+    }
+
+    /// 设备号必须**全进程固定一个**：站点自己也是把 `uu1d` 写一次 localStorage 后反复复用。
+    ///
+    /// 之前每次请求都生成新设备号，站点风控会把「同一 IP 上大量陌生设备」判为异常，
+    /// 跑一会儿就拒绝连接——现象正是「用一阵子就断，换个网又好了」。
+    #[test]
+    fn device_uuid_is_stable_across_requests() {
+        let _guard = UUID_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let a = device_uuid();
+        let b = device_uuid();
+        assert_eq!(a, b, "同一进程内设备号必须保持不变");
+        // 多个并发请求也必须拿到同一个号
+        let handles: Vec<_> = (0..8).map(|_| std::thread::spawn(device_uuid)).collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), a, "并发请求不能各拿一个新设备号");
+        }
+        // 格式与站点一致：U + 14 位时间 + 4 位序号
+        assert!(a.starts_with("U20"), "设备号应以 U20 开头，实际 {a}");
+        assert_eq!(a.len(), 19, "设备号长度应为 19，实际 {a}");
+        assert!(a[1..].chars().all(|c| c.is_ascii_digit()), "设备号应为纯数字后缀");
+        // 请求体里带的必须就是这个固定值
+        let body = build_body("theporny.com", "/getWhitelist", json!({}));
+        assert_eq!(body["uuid"], a, "请求体必须使用固定设备号");
+    }
+
+    /// 镜像顺序：上次成功的那条排到最前，避免每个请求都从死掉的镜像开始重试。
+    #[test]
+    fn host_order_prefers_the_last_good_mirror() {
+        // 默认按内置顺序
+        assert_eq!(host_order()[0], API_HOSTS[0]);
+        // 记住第 4 条后，它必须排到第一位，且顺序里不丢条目、不重复
+        remember_host(API_HOSTS[3]);
+        let order = host_order();
+        assert_eq!(order[0], API_HOSTS[3], "上次成功的镜像应优先");
+        assert_eq!(order.len(), API_HOSTS.len(), "不能丢镜像");
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        let mut expect = API_HOSTS.to_vec();
+        expect.sort_unstable();
+        assert_eq!(sorted, expect, "镜像集合必须与内置表一致");
+        // 复位，避免影响其它用例
+        if let Ok(mut cur) = STICKY_HOST.write() {
+            *cur = None;
+        }
+    }
+
+    /// 解析模式顺序：上次成功的模式排最前（默认仍是抗污染的 Pinned）。
+    #[test]
+    fn dns_mode_order_prefers_the_last_good_mode() {
+        use crate::net::DnsMode;
+        if let Ok(mut cur) = STICKY_DNS.write() {
+            *cur = None;
+        }
+        assert!(matches!(dns_mode_order()[0], DnsMode::Pinned), "默认先试 Pinned");
+        remember_dns_mode(DnsMode::System);
+        let order = dns_mode_order();
+        assert!(matches!(order[0], DnsMode::System), "上次成功的模式应优先");
+        // 三种模式都要保留，不能因为记忆而漏掉
+        assert!(order.iter().any(|m| matches!(m, DnsMode::Pinned)));
+        assert!(order.iter().any(|m| matches!(m, DnsMode::PublicDns)));
+        assert!(order.iter().any(|m| matches!(m, DnsMode::System)));
+        if let Ok(mut cur) = STICKY_DNS.write() {
+            *cur = None;
+        }
+    }
+
+    /// 命中 403 blocked 后必须进入冷却，期间不再发任何请求。
+    ///
+    /// 站点会把 blocked 的 IP 判为可疑，我们继续猛打只会把封禁越拖越长，
+    /// 用户看到的就是「用一阵子就断」。
+    #[tokio::test]
+    async fn blocked_enters_cooldown_and_stops_sending() {
+        clear_blocked();
+        assert!(blocked_remaining().is_none(), "初始不应处于冷却");
+
+        mark_blocked();
+        let left = blocked_remaining().expect("命中 blocked 后必须处于冷却");
+        assert!(left <= BLOCKED_COOLDOWN && left.as_secs() >= 1, "冷却时长应在区间内");
+
+        // 冷却期内 post_js 必须直接失败，且错误里带剩余秒数（不发起网络请求）
+        let err = post_js("theporny.com", "/getWhitelist", json!({}))
+            .await
+            .expect_err("冷却期内不应发出请求");
+        assert!(err.contains("秒后再试"), "错误应说明冷却，实际：{err}");
+        assert!(err.contains("临时限制"), "错误应说明是被限制，实际：{err}");
+
+        clear_blocked();
+        assert!(blocked_remaining().is_none(), "清除后应恢复");
+    }
+
+    /// 冷却状态要在并发下也生效（多个页面同时请求不能一起突破）。
+    #[tokio::test]
+    async fn blocked_cooldown_holds_under_concurrency() {
+        clear_blocked();
+        mark_blocked();
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            handles.push(tokio::spawn(async {
+                post_js("theporny.com", "/getWhitelist", json!({})).await.is_err()
+            }));
+        }
+        for h in handles {
+            assert!(h.await.unwrap(), "并发请求在冷却期内都必须被挡住");
+        }
+        clear_blocked();
+    }
+
+    /// 设备号落盘后要能读回来（重启 App 不会换号）。
+    ///
+    /// 注意：这个用例会清空进程内的 UUID 缓存（模拟重启），所以它必须与
+    /// `device_uuid_is_stable_across_requests` 串行。cargo test 默认多线程跑，
+    /// 两个用例共享同一个全局 UUID，会互相干扰——用一个互斥锁把这两条串起来。
+    #[test]
+    fn device_uuid_survives_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "hghubx-uuid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _guard = UUID_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::fs::create_dir_all(&dir).unwrap();
+        bind_uuid(&dir);
+        let first = device_uuid();
+        // 模拟重启：清掉内存缓存后重新 bind，应读回同一个号
+        if let Ok(mut cur) = UUID.write() {
+            *cur = None;
+        }
+        bind_uuid(&dir);
+        let second = device_uuid();
+        assert_eq!(first, second, "重启后设备号必须保持不变");
+        assert!(dir.join("device.json").exists(), "设备号应落盘");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

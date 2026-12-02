@@ -29,6 +29,11 @@ HGhubX 原本只对接黄果 AI 一套后端。thePorny 是**另一套协议**�
   - 字段映射：`to_card` → `VideoCard`，`to_detail` → `Detail`（恒 1 集）
   - 业务命令：`feed` / `detail` / `play` / `search` / `related` / `categories`
   - `feed(page, pool)`：`pool` 是首页内容池（`home_recent` / `home_hot` / …）
+  - 设备号 `device_uuid()`：全进程固定一个，落盘 `device.json`（站点只生成一次
+    `uu1d`，每次请求都换新号会被风控判成大量陌生设备）
+  - 线路粘滞 `STICKY_HOST` / `STICKY_DNS`：上次成功的镜像与解析模式优先，
+    避免每个请求都从死掉的线路开始重试
+  - 403 blocked 冷却 `BLOCKED_UNTIL`：命中后 90 秒内不再发任何请求
   - `search_sorted` + `search_body`：站点唯一支持排序的入口
     （`sortBy=time|views` + `filterCategory=all|91|taiwan|japan|eu`），
     白名单收敛，非法值回落默认
@@ -259,6 +264,65 @@ TypeScript 的类型注解**不会**在运行时转换，所以必须在 `src/ap
 ```
 
 修复前那 9 张就是「分类里只显示一部分」缺的那些。
+
+### 4.4.3b 用一阵子就断连（换网能恢复）
+
+这是三个 bug 叠加，全部与「被站点风控盯上」有关。共同特征是**换 IP 就恢复**，
+所以看起来像本地 DNS 坏了，其实是站点在按 IP 限流。
+
+**① 每次请求都换设备号（主因）**
+
+站点 `tryToVerifyOrAddUuid()` 只在首次生成一次 `uu1d` 写进 localStorage，
+之后 `buildJsRequest()` 每次从 localStorage 读**同一个值**：
+
+```js
+C = localStorage.getItem("uu1d") || "novalue"
+// { endpoint, fields: { app, isStandalone, theLink, uuid: C, url, version } }
+```
+
+我们的 `new_uuid()` 是**每个请求都生成一个新的**（还带秒级时间戳）。
+站点风控看到的是「同一 IP 上短时间内冒出成千上万个陌生设备」，跑一会儿就拒绝。
+
+修复：设备号改为**全进程固定一个**，首次生成后落盘到 `device.json`
+（与 `line.json` 同目录），重启复用。`tp::bind_uuid()` 在 setup 里调用。
+
+**② 每个请求都从第一条镜像重新试**
+
+`post_js` 之前每次都从 `API_HOSTS[0]` 开始，每条镜像再跑 3 种解析模式。
+第一条不通时，一个请求就要 **7 × 3 = 21 次失败尝试**，这些失败全部计入风控。
+
+修复：`STICKY_HOST` 记住上次成功的镜像并优先复用；`STICKY_DNS` 同理记住
+上次成功的解析模式（默认仍是抗污染的 Pinned）。这与站点自己按
+`latency_*` 挑最快线路的做法一致。
+
+**③ 命中 403 blocked 后继续猛打**
+
+站点把 403 blocked 视为「这个 IP 可疑」，而且站点自己还会往 `/banned`
+再报一次。我们之前会继续把剩下 6 条镜像全试一遍，越打封得越久。
+
+修复：命中 blocked 后记 90 秒冷却（`BLOCKED_UNTIL`），冷却期内 `post_js`
+**不发任何请求**，直接返回带剩余秒数的错误。前端 `RATE_LIMITED` 正则让这类
+错误不再进入「网络抖动重试」分支。
+
+顺带把封面前端重试从 3 次收到 2 次（Rust 侧已经对原图/候选源各重试一次，
+再叠就是 8 次上游请求）。
+
+实测效果（`cargo test --lib live_tp_probe -- --ignored --nocapture`）：
+
+```
+修复前：7 条镜像 × 3 模式，全量打满才返回
+修复后：v2.cdn199.com  ERR 270ms  已暂停 90 秒
+        v2.kekecdn.net ERR   0ms  临时限制，请 89 秒后再试
+        v2.luchu.org   ERR   0ms  ...
+```
+
+测试锁死了这三点：`device_uuid_is_stable_across_requests`（含并发）、
+`device_uuid_survives_restart`、`host_order_prefers_the_last_good_mirror`、
+`dns_mode_order_prefers_the_last_good_mode`、`blocked_enters_cooldown_and_stops_sending`、
+`blocked_cooldown_holds_under_concurrency`。
+
+> 注意：设备号是进程级全局状态，涉及它的两个用例用 `UUID_TEST_LOCK` 串行，
+> 否则会互相清缓存而偶发失败。
 
 ### 4.4.4 打包时前端没被重新嵌入
 

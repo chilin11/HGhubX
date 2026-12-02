@@ -199,7 +199,13 @@ export function CloseBtn({ onClick }: { onClick: () => void }) {
  * 中间任何一跳抖动（并发抢带宽、CDN 限速、解密偶发失败）都会让这张图 502。
  * 原来一次失败就永久灰块，表现为「分类里只有一部分缩略图」。
  * 这里退避重试：400ms → 1.2s → 2.8s，三次都失败才认输。 */
-const IMG_RETRY_DELAYS = [400, 1200, 2800];
+/* 封面失败重试的退避间隔。
+ *
+ * Rust 侧 `load_image` 已经对「原图 → WebP 候选源」各重试一次，所以前端每多一次
+ * 重试就是再打一轮上游。站点风控按 IP 计失败次数，退避太多反而更容易被限流
+ * （表现是「用一阵子缩略图全灰、换网才好」），所以这里只留两次。
+ */
+const IMG_RETRY_DELAYS = [600, 2000];
 
 export function Img({ src, alt = "", className = "", eager = false, raw = false }: {
   src: string; alt?: string; className?: string; eager?: boolean; raw?: boolean;

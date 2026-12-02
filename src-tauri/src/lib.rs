@@ -88,6 +88,8 @@ pub fn run() {
                 let _ = std::fs::create_dir_all(&dir);
                 // 上次选择的线路（设置 → 线路）在启动时恢复
                 net::bind_base(&dir);
+                // 设备号只生成一次并复用（每次换新号会被站点风控判成大量陌生设备）
+                tp::bind_uuid(&dir);
                 playback_log::bind(&dir);
                 let state: tauri::State<Api> = app.state();
                 state.session.bind(dir);
