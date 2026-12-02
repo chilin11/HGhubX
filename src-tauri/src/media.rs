@@ -169,8 +169,11 @@ fn webp_candidate(url: &str) -> Option<String> {
 }
 
 /// 下载并解一张封面。空响应必须当失败——否则那张图会永久留白。
+///
+/// missav 的封面在 `d.surrit.com`（同一套 Cloudflare TLS 指纹校验），走
+/// [`crate::missav_http`]；其它站点仍是普通通道 + AES 解密。
 async fn fetch_cover(url: &str) -> Result<(String, Vec<u8>), String> {
-    let (_, bytes) = fetch_bytes(url).await?;
+    let (_, bytes) = media_bytes(url).await?;
     if bytes.is_empty() {
         return Err("封面返回空内容（上游边缘缓存空对象）".to_string());
     }
@@ -289,6 +292,18 @@ fn map_uri_attributes(line: &str, mut rewrite: impl FnMut(&str) -> String) -> St
     format!("{tag}:{}", mapped.join(","))
 }
 
+/// 取媒体字节：missav 的 CDN（`c.surrit.com`）要求 Chrome TLS 指纹 +
+/// 站点 Referer，普通 reqwest 一律 403，必须走 [`crate::missav_http`]。
+///
+/// 其余站点（黄果 AI / thePorny）继续用通用通道。
+async fn media_bytes(url: &str) -> Result<(Option<String>, Vec<u8>), String> {
+    if crate::missav_http::is_surrit(url) {
+        return crate::missav_http::get_media(url).await;
+    }
+    let (ctype, bytes) = fetch_bytes(url).await?;
+    Ok((ctype, bytes))
+}
+
 fn rewrite_uri_attr(line: &str, prefix: &str) -> String {
     map_uri_attributes(line, |uri| format!("{prefix}/seg?u={}", enc(uri)))
 }
@@ -300,7 +315,7 @@ pub async fn load_playlist(url: &str, prefix: &str) -> Result<Arc<String>, Strin
     if let Some(hit) = PL_CACHE.lock().unwrap().get(&cache_key).cloned() {
         return Ok(hit);
     }
-    let (_, bytes) = fetch_bytes(url).await?;
+    let (_, bytes) = media_bytes(url).await?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "播放列表不是 UTF-8 文本")?;
     if !text.trim_start_matches('\u{feff}').starts_with("#EXTM3U") {
         return Err("响应不是 HLS 播放列表".into());
@@ -370,7 +385,7 @@ pub async fn load_segment(url: &str) -> Result<(Option<String>, Arc<Vec<u8>>), S
     if let Some((ctype, hit)) = SEG_CACHE.lock().unwrap().get(url).cloned() {
         return Ok((Some(ctype), hit));
     }
-    let (ctype, bytes) = fetch_bytes(url).await?;
+    let (ctype, bytes) = media_bytes(url).await?;
     let mime = ctype.clone().unwrap_or_else(|| {
         let p = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
         if p.ends_with(".ts") {

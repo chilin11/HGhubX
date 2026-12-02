@@ -20,11 +20,16 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
   const { push, lineEpoch } = useStore();
   const proto = useProtocol();
   const caps = capsOf(proto.protocol);
-  /* thePorny 的分类来自后端（站点自己的 cvideoCategories），黄果 AI 用前端写死的三频道 */
+  /* 分类来源：黄果 AI 用前端写死的三频道；thePorny / missav123 用后端下发的
+     （站点自己的分类表——thePorny 是 cvideoCategories，missav 是固定路径分类）。 */
   const channels: { cate: string; name: string; desc: string }[] =
-    proto.protocol === "theporny"
-      ? categoriesOf(proto).map((c: ProtocolCategory) => ({ cate: c.id, name: c.name, desc: "单片视频" }))
-      : CHANNELS.map((c) => ({ cate: c.cate, name: c.name, desc: c.desc }));
+    proto.protocol === "hg"
+      ? CHANNELS.map((c) => ({ cate: c.cate, name: c.name, desc: c.desc }))
+      : categoriesOf(proto).map((c: ProtocolCategory) => ({
+          cate: c.id,
+          name: c.name,
+          desc: proto.protocol === "missav" ? "可一直翻页" : "单片视频",
+        }));
   const [rows, setRows] = useState<Record<string, VideoCard[]>>({});
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState<Record<string, boolean>>({});
@@ -301,13 +306,16 @@ const originalSort = (cate: (typeof ORIGINAL_CATES)[number]["value"]) =>
 
 export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: string; onBack: () => void; wide: boolean }) {
   const { push } = useStore();
-  /* 两个源的「排序」语义不同：
+  /* 三个源的「排序」语义不同：
    *  - 黄果 AI：服务端 sort 参数（latest / hot_window / random）
-   *  - thePorny：**分类页没有任何排序**。站点 `/videos?type=` 的 DOM 里
-   *    「最新/最热/排序/热门」出现次数都是 0，带 sort/sortBy/order 参数也照样只发
-   *    `/sevenVideos?page=&type=`。它的「最新/最热」在搜索页，内容池在首页，
-   *    分类页就是个纯列表。 */
-  const isTp = useProtocolValue().protocol === "theporny";
+   *  - thePorny：**分类页没有任何排序**（站点 `/videos?type=` 的 DOM 里没有排序控件，
+   *    带 sort/sortBy/order 参数也照样只发 `/sevenVideos?page=&type=`）。
+   *    它的「最新/最热」在搜索页，内容池在首页，分类页就是个纯列表。
+   *  - missav123：分类页只有 `?page=N`，没有任何排序参数。 */
+  const protocol = useProtocolValue().protocol;
+  const isTp = protocol === "theporny";
+  /* 只有黄果 AI 认 `sort`；另外两个源传了会被忽略甚至报错，干脆不传。 */
+  const supportsSort = protocol === "hg";
   const [searching, setSearching] = useState(false);
   const [serverSort, setServerSort] = useState<(typeof CHANNEL_SORTS)[number]["value"]>("latest");
   const [originalCate, setOriginalCate] = useState<(typeof ORIGINAL_CATES)[number]["value"]>("all");
@@ -332,7 +340,7 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
     setLoading(true);
     try {
       const next = reset ? 1 : page + 1;
-      const res = isTp
+      const res = isTp || protocol === "missav"
         ? await api.category(cate, next, 20)
         : cate === "original"
           ? await api.originalVideos(originalCateOverride, next, 20, originalSort(originalCateOverride))
@@ -407,8 +415,8 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
             ))}
           </div>
         )}
-        {/* 只有黄果 AI 有服务端排序；thePorny 的分类页在站点上就是个纯列表 */}
-        {cate !== "original" && !isTp && (
+        {/* 只有黄果 AI 有服务端排序；thePorny / missav123 的分类页在站点上就是纯列表 */}
+        {cate !== "original" && supportsSort && (
           <div className="px-4 pb-3 flex gap-2 scroll-x">
             {CHANNEL_SORTS.map((s) => (
               <button key={s.value} onClick={() => changeServerSort(s.value)}

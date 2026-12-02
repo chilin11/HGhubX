@@ -1,0 +1,170 @@
+// missav123 源适配验证：真实 UI + 真实协议 Context，IPC 换成 missav 形状的夹具。
+// 不访问上游、不加载真实媒体；只验证「适配层输出 → 组件」这一层的正确性。
+//
+// 这个源的特殊性（与 thePorny 对比）：
+//   - 没有 API，正文靠隐藏 WebView 抓 HTML（CF 按 TLS 指纹拦截，见 src-tauri/src/missav.rs）
+//   - 分类是站点固定路径（release / new / chinese-subtitle / uncensored-leak），能一直往后翻
+//   - 首页没有固定分区（每次都变），所以不能像 thePorny 那样给内容池 chip
+//   - 搜索是重点：站点支持中文关键词
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
+import { chromium } from "playwright-core";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const output = join(root, "test-results", "missav-source", new Date().toISOString().replace(/[:.]/g, "-"));
+await mkdir(output, { recursive: true });
+
+const report = { transport: "local browser fixture; Tauri IPC mocked with missav shapes", passed: [], failed: [], external: [] };
+let vite, browser, page;
+
+try {
+  vite = await createServer({ root, server: { host: "127.0.0.1", port: 0, strictPort: false } });
+  await vite.listen();
+  const origin = vite.resolvedUrls.local[0];
+
+  browser = await chromium.launch({ headless: true, executablePath: process.env.BROWSER_EXECUTABLE || undefined });
+  const context = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+  page = await context.newPage();
+
+  const pageErrors = [];
+  page.on("pageerror", (e) => pageErrors.push(e.message));
+  await page.route("**/*", (route) => {
+    const url = route.request().url();
+    if (new URL(url).origin === new URL(origin).origin) return route.continue();
+    report.external.push(url);
+    return route.abort();
+  });
+
+  const open = async (view) => {
+    await page.goto(`${origin}tests/missav-source.html?view=${view}`);
+    await page.waitForFunction(() => !!document.querySelector("#root")?.children.length, null, { timeout: 20000 });
+    await page.waitForTimeout(700);
+  };
+
+  /* ── 1. 分类页：分类清单来自后端，反能力入口隐藏 ── */
+  await open("category");
+  const cats = await page.getByRole("button").evaluateAll((els) =>
+    els.map((e) => e.textContent?.trim() || "").filter((t) => t && !t.includes("视频源")),
+  );
+  const expected = ["新作上市", "最近更新", "中文字幕", "无码流出"];
+  for (const name of expected) {
+    assert(cats.some((t) => t.includes(name)), `缺少分类「${name}」，实际=${JSON.stringify(cats)}`);
+  }
+  report.passed.push("分类：后端下发的 4 个站点分类全部出现");
+
+  const body = await page.locator("body").innerText();
+  for (const [word, why] of [["吃瓜", "没有帖子"], ["专题", "没有专题"], ["标签", "没有标签"], ["排行榜", "没有榜单"]]) {
+    assert(!body.includes(word), `missav123 不应出现「${word}」入口（${why}）`);
+  }
+  report.passed.push("能力隐藏：吃瓜 / 专题 / 标签 / 排行榜入口全部不渲染");
+
+  /* ── 2. 播放页：单片视频不出现选集相关 UI ── */
+  await open("feed");
+  const feedText = await page.locator("body").innerText();
+  assert(!/第\s*\d+\s*\/\s*\d+\s*集/.test(feedText), "单片视频不应出现「第 N/M 集」徽标");
+  for (const word of ["选集", "上下划切集", "切集", "评论"]) {
+    assert(!feedText.includes(word), `单片视频不应出现「${word}」入口`);
+  }
+  report.passed.push("播放器：单片视频不出现选集 / 集数徽标 / 切集 / 评论入口");
+
+  /* ── 3. 字符串 id 贯通（番号形如 siro-5778） ── */
+  const calls = await page.evaluate(() => window.missavFixture.calls);
+  assert(calls.includes("api_protocol"), "启动必须读一次协议");
+  assert((await page.evaluate(() => window.missavFixture.calls.filter((c) => c === "api_video").length)) > 0, "播放页必须请求详情");
+  report.passed.push("链路：api_protocol 只读一次，详情按番号 id 正常请求");
+
+  /* ── 4. 首页：网格浏览、无内容池 chip、不自动播放 ──
+   *
+   * missav123 的首页每次都在变，没有 thePorny 那套固定分区，
+   * 所以「最新上传 / 当前热播 / VIP专区 / …」这些 chip 一个都不能有。 */
+  await open("home");
+  const homeText = await page.locator("body").innerText();
+  assert(homeText.includes("示例视频") || /SIRO-\d+/.test(homeText), "首页必须渲染返回的视频卡");
+  for (const pool of ["最新上传", "当前热播", "VIP专区", "日本高清", "站长推荐"]) {
+    assert(!homeText.includes(pool), `missav123 首页不应有内容池「${pool}」（那是 thePorny 的分区）`);
+  }
+  assert.equal(await page.locator("video").count(), 0, "浏览型站点首页不应出现 <video>");
+  // api_feed 不能带 pool
+  const feeds = await page.evaluate(() => window.missavFixture.feedArgs);
+  assert(feeds.length > 0, "首页必须请求列表");
+  for (const f of feeds) assert.equal(f.pool, null, `missav123 没有内容池，不应传 pool=${f.pool}`);
+  report.passed.push("首页：网格浏览、无内容池 chip、api_feed 不带 pool、不自动播放");
+
+  /* ── 5. 分类页：能一直往后翻（分页来自站点 pages，不看本页条数） ── */
+  await open("category");
+  await page.getByRole("button", { name: /新作上市/ }).first().click();
+  await page.waitForTimeout(600);
+
+  const catArgs = await page.evaluate(() => window.missavFixture.categoryArgs);
+  assert(catArgs.length > 0, "分类页必须请求分类列表");
+  assert.equal(catArgs[0].cate, "release", `应请求 release 分类，实际 ${catArgs[0].cate}`);
+  assert.equal(catArgs[0].sort, null, "missav123 分类没有 sort 参数");
+
+  // 滚到底触发下一页（夹具第 1 页 pages=2000，所以必须继续翻）
+  const before = await page.evaluate(() => window.missavFixture.categoryArgs.length);
+  await page.evaluate(() => {
+    const el = [...document.querySelectorAll("div")].find((d) => d.className.includes("scroll-y"));
+    if (el) el.scrollTop = el.scrollHeight;
+  });
+  await page.waitForFunction((n) => window.missavFixture.categoryArgs.length > n, before, { timeout: 10000 });
+  const second = await page.evaluate(() => window.missavFixture.categoryArgs.at(-1));
+  assert.equal(second.page, 2, `滚到底应请求第 2 页，实际 ${second.page}`);
+  assert.equal(second.cate, "release", "翻页不能换分类");
+  report.passed.push("分类页：滚到底自动翻到第 2 页（站点 pages=2000，可一直往后翻）");
+
+  /* ── 6. 搜索是重点：中文关键词必须原样传给后端 ── */
+  await open("search");
+  await page.waitForTimeout(500);
+  const searchText = await page.locator("body").innerText();
+  assert(searchText.includes("搜索"), "搜索页必须可用");
+
+  const input = page.locator("input[type=text], input:not([type])").first();
+  await input.fill("巨乳");
+  await input.press("Enter");
+  await page.waitForFunction(() => window.missavFixture.searchArgs.length > 0, null, { timeout: 10000 });
+  const sArg = await page.evaluate(() => window.missavFixture.searchArgs.at(-1));
+  assert.equal(sArg.q, "巨乳", `中文关键词必须原样传给后端，实际 ${JSON.stringify(sArg.q)}`);
+  assert.equal(sArg.kind, "video", "视频搜索");
+  report.passed.push("搜索：中文关键词「巨乳」原样传给后端（站点支持中文，不能转义丢字）");
+
+  /* ── 7. 播放地址统一走本地代理 ──
+   *
+   * `c.surrit.com` 对非浏览器 TLS 指纹返回 403，但 Rust 侧用 wreq 复刻
+   * Chrome 的 ClientHello 后能直接取流（见 src-tauri/src/missav_http.rs）。
+   * 所以前端不再需要「直连」特例：全部走本地 /hls、/seg，三端行为一致。 */
+  const media = await page.evaluate(async () => {
+    const api = await import("/src/api.ts");
+    return {
+      master: api.mediaUrl("https://c.surrit.com/abc/playlist.m3u8"),
+      other: api.mediaUrl("https://cdn.example/x.m3u8"),
+      seg: api.mediaUrl("https://c.surrit.com/abc/720p/video0.jpeg"),
+    };
+  });
+  assert(media.master.includes("/hls?u="),
+    `missav 主清单也走本地代理（Rust 侧过 CF），实际 ${media.master}`);
+  assert(media.other.includes("/hls?u="), `其它 m3u8 同样走代理，实际 ${media.other}`);
+  assert(media.seg.includes("/seg?u="),
+    `非 m3u8 媒体走 /seg 透传，实际 ${media.seg}`);
+  report.passed.push("播放：missav CDN 也走本地代理（TLS 指纹由 Rust 侧处理，前端无特例）");
+
+  /* ── 8. 没有任何上游请求与页面异常 ── */
+  assert.deepEqual(report.external, [], `不应有真实上游请求：${JSON.stringify(report.external)}`);
+  assert.deepEqual(pageErrors, [], `不应有页面异常：${JSON.stringify(pageErrors)}`);
+  report.passed.push("无上游流量、无页面异常");
+
+  await page.screenshot({ path: join(output, "final.png"), fullPage: true });
+  report.ok = true;
+  console.log(JSON.stringify(report, null, 2));
+} catch (error) {
+  report.ok = false;
+  report.error = String(error.stack || error);
+  console.error(report.error);
+  await page?.screenshot({ path: join(output, "failure.png"), fullPage: true }).catch(() => {});
+  process.exitCode = 1;
+} finally {
+  await browser?.close().catch(() => {});
+  await vite?.close().catch(() => {});
+}

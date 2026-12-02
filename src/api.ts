@@ -46,7 +46,7 @@ export const isLocalMedia = (src: string) => src.startsWith(`${LOCAL}/`);
 export const cover = (url?: string, _w = 480) =>
   url ? `${LOCAL}/img?u=${encodeURIComponent(url)}` : "";
 
-/** 播放列表：经本地协议改写分片地址，规避 CORS 与防盗链。 */
+/** m3u8：走本地代理，由 Rust 侧改写内部子清单 / 分片地址。 */
 export const playlist = (url: string) => `${LOCAL}/hls?u=${encodeURIComponent(url)}`;
 
 /* ── 调用封装 ───────────────────────────────────────────── */
@@ -392,7 +392,11 @@ export function directMedia(url: string): string {
   return `${LOCAL}/seg?u=${encodeURIComponent(url)}`;
 }
 
-/** 按扩展名选择代理方式：m3u8 → 播放列表改写；其它 → 原样透传 */
+/** 按扩展名选择代理方式：m3u8 → 播放列表改写；其它 → 原样透传。
+ *
+ *  missav123 的 CDN（`c.surrit.com`）对非浏览器 TLS 指纹返回 403，但**不需要**
+ *  前端特殊处理：本地代理在 Rust 侧用 TLS 指纹模拟取流（见 `missav_http.rs`），
+ *  所以这里一律走代理，三端行为一致。 */
 export function mediaUrl(url: string): string {
   return /\.m3u8(\?|$)/i.test(url) ? playlist(url) : directMedia(url);
 }

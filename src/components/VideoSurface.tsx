@@ -127,6 +127,8 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       onError?.("只能播放本地选择的文件");
       return () => video.removeEventListener("resize", onVideoResize);
     }
+    // owned / 已是本地地址 → 原样；其余 → 本地代理（missav 的 CDN 也由
+    // Rust 侧的 TLS 指纹通道取流，前端不需要区分）
     const proxied = owned || isLocalMedia(src);
     const url = proxied ? src : playlist(src);
     const useHls = !owned && !url.includes("/seg?u=");

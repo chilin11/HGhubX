@@ -26,6 +26,8 @@ pub enum Protocol {
     Hg,
     /// thePorny：`POST /js` + AES 信封（见 [`crate::tp`]）。
     ThePorny,
+    /// missav123：没有 API，用隐藏 WebView 抓 HTML（见 [`crate::missav`]）。
+    Missav,
 }
 
 impl Protocol {
@@ -34,6 +36,7 @@ impl Protocol {
         match self {
             Protocol::Hg => "hg",
             Protocol::ThePorny => "theporny",
+            Protocol::Missav => "missav",
         }
     }
 }
@@ -42,10 +45,14 @@ impl Protocol {
 ///
 /// `.ai` 曾是固定线路 2，但 2026-12-02 实测其 `/api/videos` 返回 404（nginx 页面），
 /// 不是可用的同服务入口，因此不再内置；用户仍可手动添加并自行检测。
-pub const FIXED: [(&str, &str, Protocol); 2] = [
+pub const FIXED: [(&str, &str, Protocol); 3] = [
     ("主站", "https://huangguoai.com", Protocol::Hg),
     ("thePorny", "https://theporny.com", Protocol::ThePorny),
+    ("missav123", "https://missav123.com", Protocol::Missav),
 ];
+
+/// missav123 的姊妹镜像（同一套页面结构）。
+pub const MISSAV_HOSTS: [&str; 2] = ["missav123.com", "missav.com"];
 
 /// thePorny 的同模板姊妹站（同一份 SPA + 同一个 `/js` 网关，只是 `app` 不同）。
 /// 这些主机名用同一个协议适配层，用户手填时能自动识别。
@@ -86,6 +93,9 @@ pub fn protocol_of(origin: &str) -> Protocol {
     }
     if THEPORNY_HOSTS.iter().any(|h| host == *h) || host.contains("theporny") {
         return Protocol::ThePorny;
+    }
+    if MISSAV_HOSTS.iter().any(|h| host == *h) || host.contains("missav") {
+        return Protocol::Missav;
     }
     Protocol::Hg
 }
@@ -148,6 +158,36 @@ async fn probe_one(url: String) -> Value {
     match protocol_of(&origin) {
         Protocol::Hg => probe_hg(&url, &origin).await,
         Protocol::ThePorny => probe_theporny(&url, &origin).await,
+        Protocol::Missav => probe_missav(&url, &origin).await,
+    }
+}
+
+/// missav123 判活：首页必须返回真实页面（不是 CF 挑战页）。
+///
+/// 这个站点的正文需要 TLS 指纹模拟才能取到（见 [`crate::missav_http`]），
+/// 但探活只需要「站点是否可达」，所以用普通 GET 看响应体：
+/// CF 挑战页（`Just a moment`）判定为不可用，真实页面判定为可用。
+async fn probe_missav(url: &str, origin: &str) -> Value {
+    let target = format!("{origin}/");
+    let started = Instant::now();
+    match crate::net::get(&target, PROBE_TIMEOUT, Some("text/html"), None).await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            let ms = started.elapsed().as_millis() as u64;
+            let challenged = body.contains("Just a moment") || body.contains("cf-challenge");
+            let ok = status == 200 && !challenged;
+            let mut out = json!({
+                "url": url, "ok": ok, "status": status, "ms": ms, "protocol": "missav",
+            });
+            if challenged {
+                out["error"] = json!("站点要求人机验证（需要在 App 内打开一次该源）");
+            } else if status != 200 {
+                out["error"] = json!(format!("HTTP {status}"));
+            }
+            out
+        }
+        Err(e) => json!({ "url": url, "ok": false, "ms": 0, "protocol": "missav", "error": e }),
     }
 }
 
@@ -313,6 +353,17 @@ pub async fn health() -> Value {
                 "status": hit.status,
             })
         }
+        Protocol::Missav => {
+            let hit = probe_missav(&current, &current).await;
+            json!({
+                "base": current,
+                "protocol": protocol.id(),
+                "ok": hit["ok"].clone(),
+                "ms": hit["ms"].clone(),
+                "status": hit["status"].clone(),
+                "error": hit.get("error").cloned().unwrap_or(Value::Null),
+            })
+        }
         Protocol::ThePorny => {
             let app = url::Url::parse(&current)
                 .ok()
@@ -362,9 +413,23 @@ mod tests {
     fn fixed_table_exposes_protocol() {
         let list = fixed();
         let arr = list.as_array().unwrap();
-        assert_eq!(arr.len(), 2);
+        assert_eq!(arr.len(), FIXED.len(), "内置源数量应与 FIXED 一致");
         assert_eq!(arr[0]["protocol"], "hg");
         assert_eq!(arr[1]["protocol"], "theporny");
+        assert_eq!(arr[2]["protocol"], "missav");
+        // 三个内置源必须各用一个不同的协议标识
+        let ids: Vec<&str> = arr.iter().filter_map(|v| v["protocol"].as_str()).collect();
+        assert_eq!(ids, vec!["hg", "theporny", "missav"]);
+    }
+
+    /// missav 的主机名（含姊妹站）必须识别成自己的协议。
+    #[test]
+    fn missav_hosts_are_recognised() {
+        assert_eq!(protocol_of("https://missav123.com"), Protocol::Missav);
+        assert_eq!(protocol_of("https://missav.com"), Protocol::Missav);
+        // 不能被误判成其它协议
+        assert_eq!(protocol_of("https://theporny.com"), Protocol::ThePorny);
+        assert_eq!(protocol_of("https://huangguoai.com"), Protocol::Hg);
     }
 
     /// 手动跑：`cargo test --lib -- --ignored lines::tests::mirrors_live -- --nocapture`

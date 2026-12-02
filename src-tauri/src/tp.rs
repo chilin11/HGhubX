@@ -840,8 +840,14 @@ fn safe_segment(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    /// 设备号是进程级全局状态，涉及它的用例必须串行。
-    static UUID_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// 设备号 / 镜像粘滞 / 解析模式 / 403 冷却都是**进程级全局状态**，
+    /// 任何触碰它们的用例都必须串行——否则两条用例会互相清掉对方刚设的状态，
+    /// 偶发失败（实测 63 条里偶尔挂 1 条）。
+    static GLOBAL_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn global_lock() -> std::sync::MutexGuard<'static, ()> {
+        GLOBAL_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     use super::*;
 
@@ -896,7 +902,7 @@ mod tests {
     /// 跑一会儿就拒绝连接——现象正是「用一阵子就断，换个网又好了」。
     #[test]
     fn device_uuid_is_stable_across_requests() {
-        let _guard = UUID_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = global_lock();
         let a = device_uuid();
         let b = device_uuid();
         assert_eq!(a, b, "同一进程内设备号必须保持不变");
@@ -917,6 +923,7 @@ mod tests {
     /// 镜像顺序：上次成功的那条排到最前，避免每个请求都从死掉的镜像开始重试。
     #[test]
     fn host_order_prefers_the_last_good_mirror() {
+        let _guard = global_lock();
         // 默认按内置顺序
         assert_eq!(host_order()[0], API_HOSTS[0]);
         // 记住第 4 条后，它必须排到第一位，且顺序里不丢条目、不重复
@@ -938,6 +945,7 @@ mod tests {
     /// 解析模式顺序：上次成功的模式排最前（默认仍是抗污染的 Pinned）。
     #[test]
     fn dns_mode_order_prefers_the_last_good_mode() {
+        let _guard = global_lock();
         use crate::net::DnsMode;
         if let Ok(mut cur) = STICKY_DNS.write() {
             *cur = None;
@@ -961,6 +969,7 @@ mod tests {
     /// 用户看到的就是「用一阵子就断」。
     #[tokio::test]
     async fn blocked_enters_cooldown_and_stops_sending() {
+        let _guard = global_lock();
         clear_blocked();
         assert!(blocked_remaining().is_none(), "初始不应处于冷却");
 
@@ -982,6 +991,7 @@ mod tests {
     /// 冷却状态要在并发下也生效（多个页面同时请求不能一起突破）。
     #[tokio::test]
     async fn blocked_cooldown_holds_under_concurrency() {
+        let _guard = global_lock();
         clear_blocked();
         mark_blocked();
         let mut handles = Vec::new();
@@ -1011,7 +1021,7 @@ mod tests {
                 .unwrap()
                 .subsec_nanos()
         ));
-        let _guard = UUID_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = global_lock();
         std::fs::create_dir_all(&dir).unwrap();
         bind_uuid(&dir);
         let first = device_uuid();

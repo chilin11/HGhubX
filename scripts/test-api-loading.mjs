@@ -35,12 +35,66 @@ try {
   await visible(page.getByText(/服务器请求失败（HTTP 404）/));
   assert.equal(await page.locator(".spinner").count(), 0, "Failed home must stop spinning");
   assert(!await page.locator("body").innerText().then(s => s.includes("<html>")), "Hide gateway HTML from UI");
+  /* ── 两个出口都必须真的可点 ──
+   *
+   * 曾经的 bug：`切换视频源` 用 `-mt-10` 叠在 Empty 上方，而 Empty 自己有 `py-16`，
+   * 它的内边距盒子盖住了按钮，`elementFromPoint` 命中的是 Empty 的 div，
+   * 点击被吃掉（用户看到的就是「点了没反应」）。这里直接按命中测试断言。 */
+  const hitTest = (name) => page.evaluate((label) => {
+    const btn = [...document.querySelectorAll("button")]
+      .find((b) => (b.textContent || "").trim() === label);
+    if (!btn) return { found: false };
+    const r = btn.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return {
+      found: true,
+      selfHit: !!hit && (hit === btn || btn.contains(hit)),
+      hitter: hit ? hit.tagName + "." + (hit.className || "").toString().slice(0, 40) : null,
+      box: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+    };
+  }, name);
+
+  for (const label of ["重试", "切换视频源"]) {
+    const hit = await hitTest(label);
+    assert(hit.found, `首页错误页必须有「${label}」按钮`);
+    assert.equal(hit.selfHit, true,
+      `「${label}」必须可点（命中测试被 ${hit.hitter} 挡住），box=${JSON.stringify(hit.box)}`);
+  }
+  report.passed.push("Home error: 重试 / 切换视频源 都可命中（不被 Empty 内边距遮挡）");
+
+  /* 左上角视频源下拉在错误态下也必须还在、且可点 —— 用户反馈「没办法左上角换源」。 */
+  const picker = page.getByRole("button", { name: /^视频源：/ });
+  assert.equal(await picker.count(), 1, "首页错误页左上角必须有视频源下拉");
+  await picker.scrollIntoViewIfNeeded();
+  assert.equal(await picker.isVisible(), true, "视频源下拉必须可见");
+  const pickerBox = await picker.boundingBox();
+  assert(pickerBox && pickerBox.width > 0 && pickerBox.height > 0, "视频源下拉必须有可点面积");
+  await picker.click({ timeout: 5000 });
+  await visible(page.getByRole("listbox", { name: "选择视频源" }));
+  report.passed.push("Home error: 左上角视频源下拉可见可点（展开出选择列表）");
+  await page.keyboard.press("Escape");
+
+  /* 重试期间错误页必须还在（标题变「正在重试…」），不能闪一下变 spinner ——
+     那就是用户说的「重试一闪而过」。 */
   await page.getByRole("button", { name: "重试", exact: true }).click();
   await page.waitForFunction(() => window.apiLoadingFixture.history.length === 2);
+  await visible(page.getByText("正在重试…", { exact: true }));
+  await visible(page.getByText(/服务器请求失败（HTTP 404）/));
+  report.passed.push("Home error: 重试期间保留错误页并显示「正在重试…」（不再一闪而过）");
+
   await complete("api_feed", "", "empty");
   await visible(page.getByText("暂无视频", { exact: true }));
   assert.equal(await page.locator(".spinner").count(), 0);
   report.passed.push("Home: 404 ends loading, readable error, explicit retry, empty result");
+
+  /* 再失败一次，验证「切换视频源」真的跳转到视频源管理页 */
+  await page.goto(`${origin}tests/api-loading.html?page=home`);
+  await page.waitForFunction(() => window.apiLoadingFixture.history.length === 1);
+  await complete("api_feed", "", "404");
+  await visible(page.getByText("首页加载失败", { exact: true }));
+  await page.getByRole("button", { name: "切换视频源", exact: true }).click();
+  await page.waitForFunction(() => window.apiLoadingFixture.stackKinds.includes("sources"), null, { timeout: 8000 });
+  report.passed.push("Home error: 切换视频源 真的压入 sources 页面");
 
   await page.goto(`${origin}tests/api-loading.html`);
   await page.waitForFunction(() => window.apiLoadingFixture.ready);

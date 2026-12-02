@@ -338,3 +338,119 @@ C = localStorage.getItem("uu1d") || "novalue"
 - 站点重建 `main.<hash>.js` 后，AES 口令与 `version` 可能变；
   口令在 `tp.rs::PASS`，版本在 `tp.rs::VERSION`。
 - 该源不支持登录，因此点赞 / 收藏 / 评论只在本地生效或被明确拒绝。
+
+---
+
+# 附：missav123.com 源（第三套协议）
+
+这个源与前两个都不同：**没有可用的 API**，只能抓 HTML；而 Cloudflare 校验
+**TLS 指纹（JA3/JA4 + ALPN + HTTP/2 设置）**，普通 HTTP 客户端一律 403。
+
+## 为什么用 TLS 指纹模拟，而不是浏览器
+
+实测矩阵（2026-12，本机直连）：
+
+| 方式 | 站点 HTML | 媒体 CDN |
+| --- | --- | --- |
+| `curl` + 全套浏览器头（UA/Accept/Sec-Fetch…） | 403 `Just a moment` | 403 |
+| `curl` + 真实 `cf_clearance` cookie | 403（cookie 绑定指纹） | 403 |
+| `reqwest`(rustls) + 浏览器头 | 403 | 403 |
+| 真实 Chromium（headless，关 `navigator.webdriver`） | 200 | 200 |
+| **`wreq` + `Emulation::Chrome131`** | **200** | **200** |
+
+`wreq` 用打过补丁的 BoringSSL 把 ClientHello 做得和真 Chrome 一致，所以能直接
+过 —— **不需要 cookie、不需要过挑战、也不需要浏览器窗口**。
+
+这不只是「更省事」：Tauri 在 Android / iOS 上创建第二个窗口需要额外的
+Activity，隐藏 WebView 方案在手机上根本跑不起来。纯 Rust 通道在三端行为一致。
+
+实现见 [`src-tauri/src/missav_http.rs`](../src-tauri/src/missav_http.rs)：一个全局
+复用的 `Client`（`Emulation::Chrome131` + 跟随重定向），抓 HTML 走 `get_html`，
+抓媒体走 `get_media`。
+
+## 两个必须记住的细节
+
+**① `/cn/` 会 301 到 `/dmNNN/cn`。** 分站前缀每次部署都可能变，客户端必须跟随
+重定向，否则只拿到一个空跳转。`Client` 上设了 `redirect::Policy::limited(5)`。
+
+**② 媒体 CDN 额外要求 `Referer: https://missav123.com/`。** 少了它、或换成别的
+站点，`c.surrit.com` 都返回 403（即使 TLS 指纹已经通过）。`get_media` 固定带上。
+
+## 站点结构（2026-12 实测）
+
+| 项 | 值 |
+| --- | --- |
+| 列表/搜索每页 | 12 张卡（**不保证**：实测第 2 页 10 条、搜索 11 条） |
+| 卡片容器 | `class="thumbnail group"` |
+| 卡片链接 | `<a href="https://missav123.com/cn/<slug>">` |
+| 封面 | `<img data-src="https://d.surrit.com/<slug>/cover-t.jpg">` |
+| 分类路径 | `/dm635/cn/release?page=N`（`dmNNN` 前缀会变，必须从首页解析） |
+| 分页上限 | 2000 页（实测 page=50 仍有内容） |
+| 搜索 | `/cn/search/<关键词>?page=N`，**支持中文**直接放路径 |
+| 详情播放地址 | HTML 里**没有** m3u8；由 `<uuid>/seek/_0.jpg` 推出 `https://c.surrit.com/<uuid>/playlist.m3u8` |
+
+分类清单（[`missav::CATEGORIES`](../src-tauri/src/missav.rs)）：
+新作上市 `release` / 最近更新 `new` / 中文字幕 `chinese-subtitle` /
+无码流出 `uncensored-leak` / 女优 `actresses` / 类别 `genres`。
+
+## 三处容易踩的坑
+
+**① 卡片切分不能全局正则。** 首页侧栏也有 `/cn/vip`、`/cn/actresses` 这类链接，
+全局匹配会把导航当成卡片。必须按 `class="thumbnail group"` 切块，块内同时要求
+「有链接 + 有封面」才算一张卡。测试 `list_parsing_skips_nav_links_and_keeps_cards`
+锁死了这条。
+
+**② 不能用本页条数推算页数。** 站点会过滤条目，同一分类第 1 页 12 条、第 2 页
+10 条。`pagination.pages` 必须取分页控件里的最大页码，否则前端会在第 2 页就以为
+「到底了」，正是用户要的「一直不断往后翻页」的反面。
+测试 `short_page_still_reports_next_page` 锁死了这条。
+
+**③ 首页没有固定分区。** thePorny 首页有 5 个内容池（`home_recent` 等），
+missav123 的首页每次都在变，没有这套分区。所以首页**不显示内容池 chip**，
+`api_feed` 也不带 `pool`。测试 `missav-source` 里那条
+「missav123 首页不应有内容池」就是防这个回归。
+
+## 播放链
+
+媒体层不区分源：前端一律 `mediaUrl()` → 本地 `/hls`（m3u8）或 `/seg`（其它）。
+Rust 侧 `media.rs` 的 `media_bytes()` 看主机名，`*.surrit.com` 交给
+`missav_http::get_media`（TLS 指纹 + Referer），其余走通用通道。
+
+所以**前端没有任何 CDN 特例**，三端行为一致。实测链路（`live_end_to_end`）：
+
+```
+首页 43 张卡 → 分类 /dm635/cn/release?page=1（12 张，共 2000 页）
+→ 详情 dldss-576 → https://c.surrit.com/<uuid>/playlist.m3u8（692 字节）
+→ 360p/video.m3u8（109 549 字节）→ 首个分片 275 796 字节 video/MP2T
+```
+
+## 验证
+
+```bash
+# 解析层（含真实页面快照，离线可跑）
+cargo test --manifest-path src-tauri/Cargo.toml --lib missav::
+
+# 真实站点全链路（首页→分类→搜索→详情→主清单→子清单→分片）
+cargo test --manifest-path src-tauri/Cargo.toml --lib -- \
+  --ignored missav_http::tests::live_end_to_end --nocapture
+
+# 抓一份新快照再验（站点每天在变）
+BROWSER_EXECUTABLE="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  node tools/missav-grab.mjs
+
+# UI 适配
+pnpm test:missav-source
+```
+
+`pnpm test:missav-source` 断言 9 条：分类来自后端、反能力入口隐藏、单片无选集
+UI、番号 id 贯通、首页无内容池且不自动播放、分类滚到底自动翻页、中文关键词原样
+透传、CDN 走本地代理无特例、无上游流量。
+
+## 已知限制
+
+- 站点改版（卡片 class、分页参数、雪碧图路径）会让解析失效。失效时先跑
+  `tools/missav-grab.mjs` 抓一份新页面，再看 `missav::parse_list` 的断言差在哪。
+- Cloudflare 若升级到校验 `cf_clearance` 之外的行为特征（如 JS 挑战），TLS 指纹
+  模拟会失效。届时 `live_end_to_end` 会直接报「要求人机验证」。
+- 构建成本：`wreq` 依赖 `btls-sys`，第一次编译要跑 CMake + BoringSSL（约 2 分钟），
+  需要本机装 `cmake`；Android 交叉编译还需 `ANDROID_NDK_HOME`。

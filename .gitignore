@@ -31,3 +31,6 @@ docs/API.md
 
 # Agent instructions (local)
 AGENTS.md
+
+# 抓取快照（体积大、且每天在变；用 tools/missav-grab.mjs 现抓）
+src-tauri/testdata/missav-live.html

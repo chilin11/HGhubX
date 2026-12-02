@@ -561,6 +561,55 @@ pub async fn api_me(state: State<'_, Api>) -> Result<Value, String> {
     Ok(me)
 }
 
+
+/* ───────────────────────── missav123（TLS 指纹抓取） ─────────────────────────
+ *
+ * 这个源没有 API，只能抓 HTML；CF 校验 TLS 指纹，所以抓取走
+ * [`crate::missav_http`]（wreq + BoringSSL 复刻 Chrome），解析在 [`crate::missav`]。
+ */
+
+/// 抓一页 HTML。路径先过站内白名单，再交给 TLS 通道。
+async fn missav_html(path: &str) -> Result<String, String> {
+    let safe = crate::missav::sanitize_path(path)
+        .ok_or_else(|| "站内路径无效".to_string())?;
+    crate::missav_http::get_html(&safe).await
+}
+
+/// 列表 / 搜索共用：抓 HTML → 解析成前端分页结构。
+async fn missav_list(path: &str, page: u32) -> Result<Value, String> {
+    let html = missav_html(path).await?;
+    let out = crate::missav::list_response(&html, page);
+    if out["items"].as_array().is_some_and(|a| a.is_empty())
+        && crate::missav::parse_pages(&html) == 1
+        && page > 1
+    {
+        // 翻到超出范围：明确报错，别让前端以为「还有下一页」
+        return Err("已经到最后一页了".into());
+    }
+    Ok(out)
+}
+
+/// 首页：每次重新抓（站点首页内容每次都在变），不做长缓存。
+async fn missav_home(page: u32) -> Result<Value, String> {
+    missav_list(&crate::missav::page_path(crate::missav::HOME_PATH, page), page).await
+}
+
+/// 分类：站点把分类入口写成 `/dmNNN/<lang>/<tail>`，前缀会变，
+/// 所以先抓首页解析出真实路径再翻页。
+async fn missav_category(tail: &str, page: u32) -> Result<Value, String> {
+    let home = missav_html(crate::missav::HOME_PATH).await?;
+    let base = crate::missav::category_path(&home, tail)
+        .ok_or_else(|| format!("站点上找不到分类「{tail}」（首页结构可能已变）"))?;
+    missav_list(&crate::missav::page_path(&base, page), page).await
+}
+
+/// 详情 → `Detail`；顺带给出播放地址（详情页本身没有 m3u8）。
+async fn missav_detail(slug: &str) -> Result<Value, String> {
+    let path = crate::missav::detail_path(slug).ok_or_else(|| "视频 id 无效".to_string())?;
+    let html = missav_html(&path).await?;
+    Ok(crate::missav::parse_detail(&html, slug))
+}
+
 /* ───────────────────────── 列表 ───────────────────────── */
 
 #[tauri::command]
@@ -575,6 +624,11 @@ pub async fn api_feed(
     if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
         let _ = size;
         return crate::tp::feed(page, pool.as_deref().unwrap_or(DEFAULT_TP_POOL)).await;
+    }
+    // missav123：站点首页每次都在变，所以每次重新抓
+    if crate::lines::current_protocol() == crate::lines::Protocol::Missav {
+        let _ = (size, pool);
+        return missav_home(page).await;
     }
     state
         .get(&format!("/api/videos?page={page}&size={size}"))
@@ -660,6 +714,11 @@ pub async fn api_category(
         let _ = (size, &sort);
         return crate::tp::feed(page, &cate).await;
     }
+    // missav123：分类是站点路径（release / new / …），分页可以一直往后翻
+    if crate::lines::current_protocol() == crate::lines::Protocol::Missav {
+        let _ = (size, &sort);
+        return missav_category(&cate, page).await;
+    }
     let sort = match sort.as_deref() {
         Some(s) if !s.trim().is_empty() => format!("&sort={s}"),
         _ => String::new(),
@@ -694,6 +753,20 @@ pub async fn api_search(
     sort: Option<String>,
     cate: Option<String>,
 ) -> Result<Value, String> {
+    // missav123：搜索是重点（站点支持中文关键词，直接放路径里）
+    if crate::lines::current_protocol() == crate::lines::Protocol::Missav {
+        let _ = (size, &sort, &cate);
+        if kind.as_deref() == Some("post") {
+            return Ok(json!({ "items": [], "keyword": q, "pagination": { "page": page, "pages": 0, "size": 0, "total": 0 } }));
+        }
+        if q.trim().is_empty() {
+            return Ok(json!({ "items": [], "keyword": q, "pagination": { "page": page, "pages": 1, "size": 0, "total": 0 } }));
+        }
+        let path = crate::missav::search_path(&q, page);
+        let mut out = missav_list(&path, page).await?;
+        out["keyword"] = json!(q);
+        return Ok(out);
+    }
     // thePorny 只有视频搜索，没有吃瓜帖
     if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
         let _ = size;
@@ -760,6 +833,9 @@ pub async fn api_video(state: State<'_, Api>, id: String) -> Result<Value, Strin
     if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
         return crate::tp::detail(&id).await;
     }
+    if crate::lines::current_protocol() == crate::lines::Protocol::Missav {
+        return missav_detail(&id).await;
+    }
     let numeric: i64 = id.parse().map_err(|_| "视频 id 无效".to_string())?;
     state.get(&format!("/api/videos/{numeric}")).await
 }
@@ -795,6 +871,23 @@ fn has_play_url(info: &Value) -> bool {
 
 #[tauri::command]
 pub async fn api_play(state: State<'_, Api>, id: String, ep: u32) -> Result<Value, String> {
+    // missav123 单片：播放地址由详情页的雪碧图 uuid 推出
+    if crate::lines::current_protocol() == crate::lines::Protocol::Missav {
+        let _ = ep;
+        let d = missav_detail(&id).await?;
+        let url = d["video_url"].as_str().unwrap_or_default().to_string();
+        if url.is_empty() {
+            return Err("这个视频没有可播放的地址（站点可能已下架）".into());
+        }
+        return Ok(json!({
+            "id": id,
+            "episode": 1,
+            "title": d["title"].clone(),
+            "video_url": url,
+            "streams": { "main": url },
+            "m3u8s": d["m3u8s"].clone(),
+        }));
+    }
     // thePorny 单片：没有「集」，详情里直接给 m3u8
     if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
         return crate::tp::play(&id, ep).await;
@@ -1227,6 +1320,10 @@ pub async fn api_protocol() -> Result<Value, String> {
         "base": crate::net::base(),
         "categories": match protocol {
             crate::lines::Protocol::ThePorny => crate::tp::categories(),
+            crate::lines::Protocol::Missav => json!(crate::missav::CATEGORIES
+                .iter()
+                .map(|(id, name, _)| json!({ "id": id, "name": name }))
+                .collect::<Vec<_>>()),
             crate::lines::Protocol::Hg => json!([]),
         },
     }))
@@ -1234,9 +1331,31 @@ pub async fn api_protocol() -> Result<Value, String> {
 
 /// 相关推荐：`/api/videos/{id}/related` 返回 data.items。
 #[tauri::command]
-pub async fn api_related(state: State<'_, Api>, id: String) -> Result<Value, String> {
+pub async fn api_related(
+    state: State<'_, Api>,
+    id: String,
+) -> Result<Value, String> {
     if crate::lines::current_protocol() == crate::lines::Protocol::ThePorny {
         return crate::tp::related(&id).await;
+    }
+    // missav123 没有「相关」接口：用编号前缀（`siro-5778` → `siro`）搜同系列，
+    // 与站点自己的做法一致（番号前缀就是系列）。
+    if crate::lines::current_protocol() == crate::lines::Protocol::Missav {
+        let series = id.split('-').next().unwrap_or("").to_string();
+        if series.is_empty() || series.len() > 12 {
+            return Ok(json!({ "items": [] }));
+        }
+        let path = crate::missav::search_path(&series, 1);
+        let Ok(html) = missav_html(&path).await else {
+            // 相关推荐是锦上添花，抓不到就当没有，不要影响播放页
+            return Ok(json!({ "items": [] }));
+        };
+        let items: Vec<Value> = crate::missav::parse_list(&html)
+            .into_iter()
+            .filter(|c| c.get("id").and_then(Value::as_str) != Some(id.as_str()))
+            .take(12)
+            .collect();
+        return Ok(json!({ "items": items }));
     }
     let numeric: i64 = id.parse().map_err(|_| "视频 id 无效".to_string())?;
     state

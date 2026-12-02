@@ -37,9 +37,16 @@ const fixture = {
   pending,
   page1,
   page2,
-  resolveNext() {
-    const request = pending.shift();
-    if (!request) throw new Error("no pending api_category request");
+  /* 按 sort 精确挑请求：列表短时 IntersectionObserver 会在「换排序后」顺手再要
+     一页（上一轮排序的 page 2），排队在最新请求前面。如果按 FIFO 出队，测试就会
+     去 resolve 那条已经过期、seq 对不上的请求，界面永远停在骨架屏。
+     所以这里从后往前找参数匹配的那一条，过期请求就一直挂着无所谓。 */
+  resolveNext(wantSort?: string) {
+    const index = wantSort
+      ? pending.map((item, i) => (item.args.sort === wantSort ? i : -1)).filter((i) => i >= 0).pop()
+      : pending.length - 1;
+    if (index === undefined || index < 0) throw new Error(`no pending api_category request for sort=${String(wantSort)}`);
+    const request = pending.splice(index, 1)[0];
     const page = Number(request.args.page);
     const sort = request.args.sort as string | undefined;
     const source = page === 1 ? page1 : page2;

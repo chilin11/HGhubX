@@ -9,6 +9,8 @@ mod logging;
 mod macos_titlebar;
 mod media;
 mod media_dns;
+mod missav;
+mod missav_http;
 mod net;
 mod network_policy;
 mod playback_log;

@@ -26,6 +26,7 @@ export const GROUP_MAX = 12;
 export const BUILTIN_SOURCES: { url: string; note: string }[] = [
   { url: "https://huangguoai.com", note: "主站" },
   { url: "https://theporny.com", note: "thePorny" },
+  { url: "https://missav123.com", note: "missav123" },
 ];
 
 export const sourceId = (url: string) => `site:${url}`;
@@ -111,19 +112,24 @@ export const sourceName = (e: Pick<SourceEntry, "note" | "url">) => e.note || ho
 
 /** 站点后端协议（与 Rust `lines::protocol_of` 同一套规则）。
  *  只用于展示与文案，真正分发在 Rust 侧；两边不一致时以 Rust 为准。 */
-export type SiteProtocol = "hg" | "theporny";
+export type SiteProtocol = "hg" | "theporny" | "missav";
 
 const THEPORNY_HOSTS = ["theporny.com", "madoumedia.org", "xchina.day", "xchina.tube"];
+const MISSAV_HOSTS = ["missav123.com", "missav.com"];
 
 export function protocolOf(url: string): SiteProtocol {
   const host = hostOfUrl(url).toLowerCase();
   if (host === "huangguoai.com") return "hg";
   if (THEPORNY_HOSTS.includes(host) || host.includes("theporny")) return "theporny";
+  if (MISSAV_HOSTS.includes(host) || host.includes("missav")) return "missav";
   return "hg";
 }
 
 /** 协议短标签，列表里用 */
-export const protocolLabelOf = (url: string) => (protocolOf(url) === "theporny" ? "单片" : "短剧");
+export const protocolLabelOf = (url: string) => {
+  const p = protocolOf(url);
+  return p === "theporny" ? "单片" : p === "missav" ? "单片" : "短剧";
+};
 export const hostOfUrl = (url: string) => { try { return new URL(url).host; } catch { return url; } };
 
 /** 「3 分钟前」式的相对时间 */

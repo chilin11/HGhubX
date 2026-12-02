@@ -10,7 +10,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { api } from "./api";
 import { useStore } from "./store";
 
-export type Protocol = "hg" | "theporny";
+export type Protocol = "hg" | "theporny" | "missav";
 
 export type ProtocolCategory = { id: string; name: string };
 
@@ -48,16 +48,23 @@ export const CAPS: Record<Protocol, {
 }> = {
   hg: { episodes: true, posts: true, ranks: true, topics: true, users: true, comments: true, login: true },
   theporny: { episodes: false, posts: false, ranks: false, topics: false, users: false, comments: false, login: false },
+  /* missav123：单片浏览 + 搜索，没有帖子/榜单/专题/用户/评论/登录。
+     分类是站点的固定路径（新作上市 / 最近更新 / 中文字幕 / 无码流出），可一直翻页。 */
+  missav: { episodes: false, posts: false, ranks: false, topics: false, users: false, comments: false, login: false },
 };
 
 export const capsOf = (p: Protocol) => CAPS[p] ?? CAPS.hg;
+
+/** 后端返回的协议标识 → 前端的联合类型（未知值一律按黄果 AI 处理）。 */
+export const normalizeProtocol = (raw: string | undefined): Protocol =>
+  raw === "theporny" ? "theporny" : raw === "missav" ? "missav" : "hg";
 
 /** 拉一次协议信息（不依赖任何 React 上下文，供 AppProvider 与独立页面调用）。 */
 export async function fetchProtocol(): Promise<ProtocolInfo> {
   try {
     const r = await api.protocol();
     return {
-      protocol: r.protocol === "theporny" ? "theporny" : "hg",
+      protocol: normalizeProtocol(r.protocol),
       base: r.base,
       categories: Array.isArray(r.categories) && r.categories.length ? r.categories : HG_CATEGORIES,
       ready: true,
@@ -89,7 +96,7 @@ export function useProtocol(): ProtocolInfo & { ready: boolean } {
       .then((r) => {
         if (!alive.current) return;
         setInfo({
-          protocol: r.protocol === "theporny" ? "theporny" : "hg",
+          protocol: normalizeProtocol(r.protocol),
           base: r.base,
           categories: Array.isArray(r.categories) && r.categories.length ? r.categories : HG_CATEGORIES,
           ready: true,
@@ -108,7 +115,7 @@ export function useProtocol(): ProtocolInfo & { ready: boolean } {
 
 /** 分类清单：thePorny 用后端给的，黄果 AI 用前端写死的。 */
 export function categoriesOf(info: ProtocolInfo): ProtocolCategory[] {
-  return info.protocol === "theporny" ? info.categories : HG_CATEGORIES;
+  return info.protocol === "hg" ? HG_CATEGORIES : info.categories;
 }
 
 /* ───────────────────────── Context 版本 ─────────────────────────
