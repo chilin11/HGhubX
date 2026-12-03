@@ -348,15 +348,112 @@ pub const CATEGORIES: [(&str, &str, &str); 6] = [
     ("genres", "类别", "genres"),
 ];
 
+/// 这两类是**两级**的：`/cn/actresses` 与 `/cn/genres` 只是目录页，
+/// 页面里没有任何视频卡（实测 0 张），必须再点进 `/cn/actresses/<名称>`、
+/// `/cn/genres/<名称>` 才是视频列表（实测 12 张）。前端据此决定点开后
+/// 先列条目还是直接列视频。
+pub fn is_directory(tail: &str) -> bool {
+    matches!(tail, "actresses" | "genres")
+}
+
+/// 目录页（`/cn/actresses`、`/cn/genres`）里的条目 → 前端可点的分类项。
+///
+/// 条目形如 `<a href="https://missav123.com/cn/genres/%E9%AB%98%E6%B8%85">高清</a>`，
+/// 名称是 URL 编码的中文。导航项（`ranking`、`VR` 之外的分区入口）要排除。
+pub fn parse_directory(html: &str, tail: &str) -> Vec<(String, String)> {
+    /* 条目形如 `https://missav123.com/dm289/cn/actresses/<URL 编码名称>`：
+     * 每个条目**各自带一个** `dmNNN` 前缀（互不相同，所以不能统一拼）。
+     * 目录页里还有分页/排序链接（`?sort=videos`、`?page=2`）和导航项
+     * （`ranking`），用 `[^"/?#]` 与下面的 ranking 过滤一并排掉。 */
+    let pattern = format!(
+        "href=\"https://missav123\\.com/(?:dm\\d+/)?[a-z]{{2}}/{}/{}",
+        regex::escape(tail),
+        r#"([^"/?#]{1,80})"#
+    );
+    let Ok(re) = Regex::new(&pattern) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for cap in re.captures_iter(html) {
+        let raw = &cap[1];
+        if raw.eq_ignore_ascii_case("ranking") {
+            continue;
+        }
+        let name = decode_segment(raw);
+        if name.is_empty() || !seen.insert(name.clone()) {
+            continue;
+        }
+        // 保留该条目自己的 dm 前缀：拼路径时要用
+        let full = cap.get(0).map(|m| m.as_str()).unwrap_or_default();
+        let prefix = full
+            .split("missav123.com/")
+            .nth(1)
+            .and_then(|s| s.split('/').next())
+            .unwrap_or_default()
+            .to_string();
+        let id = if prefix.starts_with("dm") {
+            format!("{prefix}/{raw}")
+        } else {
+            raw.to_string()
+        };
+        out.push((id, name));
+    }
+    out
+}
+
+/// 目录条目 → 视频列表路径。
+///
+/// 条目 id 有两种形态：
+/// - `dm289/<URL 编码名称>`（女优 / 类别，每条各自带分站前缀）；
+/// - `<URL 编码名称>`（没有前缀时的兜底）。
+pub fn directory_path(tail: &str, item: &str) -> Option<String> {
+    if !is_directory(tail) {
+        return None;
+    }
+    let item = item.trim().trim_start_matches('/');
+    let safe = sanitize_path(&format!("/{item}"))?;
+    Some(if item.starts_with("dm") {
+        // `/dm289/<lang>/actresses/<名称>`：语言段夹在中间
+        let mut parts = safe.trim_start_matches('/').splitn(2, '/');
+        let prefix = parts.next().unwrap_or_default();
+        let rest = parts.next().unwrap_or_default();
+        format!("/{prefix}/cn/{tail}/{rest}")
+    } else {
+        format!("/cn/{tail}{safe}")
+    })
+}
+
 /// 从首页 HTML 里找出分类的真实路径（含 `dmNNN` 前缀）。
 ///
 /// 站点把分类入口写成 `https://missav123.com/dm635/cn/release`，
 /// 前缀每次改版可能变，所以不能写死。
 pub fn category_path(home_html: &str, tail: &str) -> Option<String> {
-    let pattern = format!(r#"/dm\d+/[a-z]{{2}}/{}(?:"|/)"#, regex::escape(tail));
-    let re = Regex::new(&pattern).ok()?;
+    // 带 `dmNNN` 前缀的（release / new / …）
+    let with_prefix = format!(r#"/dm\d+/[a-z]{{2}}/{}(?:"|/)"#, regex::escape(tail));
+    if let Ok(re) = Regex::new(&with_prefix) {
+        if let Some(found) = re.find(home_html) {
+            return Some(
+                found
+                    .as_str()
+                    .trim_end_matches('"')
+                    .trim_end_matches('/')
+                    .to_string(),
+            );
+        }
+    }
+    // 目录页（actresses / genres）在首页是**不带**前缀的 `/cn/actresses`。
+    // 少了这条兜底，这两个分类会直接报「站点上找不到分类」——用户看到的
+    // 就是「女优和类别打不开」。
+    let bare = format!(r#"/[a-z]{{2}}/{}(?:"|/|$)"#, regex::escape(tail));
+    let re = Regex::new(&bare).ok()?;
     let found = re.find(home_html)?.as_str();
-    Some(found.trim_end_matches('"').trim_end_matches('/').to_string())
+    Some(
+        found
+            .trim_end_matches('"')
+            .trim_end_matches('/')
+            .to_string(),
+    )
 }
 
 /// 搜索路径（关键词直接放路径，站点支持中文）。
@@ -589,6 +686,28 @@ mod tests {
             d["tag_links"].as_array().map(|a| a.len()),
             Some(tags.len()),
             "tag_links 应与 tags 一一对应"
+        );
+    }
+
+    /// 目录页解析：只收真条目，排掉分页/排序链接与导航项。
+    #[test]
+    fn directory_parsing_skips_paging_and_nav() {
+        let html = r#"
+            <a href="https://missav123.com/cn/actresses/ranking">女优排行</a>
+            <a href="https://missav123.com/cn/actresses?sort=videos">按视频</a>
+            <a href="https://missav123.com/cn/actresses?page=2">2</a>
+            <a href="https://missav123.com/dm289/cn/actresses/%E6%B3%A2%E5%A4%9A%E9%87%8E%E7%B5%90%E8%A1%A3">波多野结衣</a>
+            <a href="https://missav123.com/dm6681/cn/actresses/%E5%A4%A7%E6%A7%BB%E3%81%B2%E3%81%B3%E3%81%8D">大槻ひびき</a>
+        "#;
+        let entries = parse_directory(html, "actresses");
+        let names: Vec<&str> = entries.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, vec!["波多野結衣", "大槻ひびき"], "应只留两个真条目");
+        // 每条各自带自己的 dm 前缀
+        assert_eq!(entries[0].0, "dm289/%E6%B3%A2%E5%A4%9A%E9%87%8E%E7%B5%90%E8%A1%A3");
+        // 拼出来的路径必须是站点认的形态
+        assert_eq!(
+            directory_path("actresses", &entries[0].0).as_deref(),
+            Some("/dm289/cn/actresses/%E6%B3%A2%E5%A4%9A%E9%87%8E%E7%B5%90%E8%A1%A3")
         );
     }
 

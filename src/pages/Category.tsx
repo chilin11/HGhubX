@@ -3,6 +3,7 @@ import { api, fmt } from "../api";
 import type { Post, VideoCard } from "../types";
 import { useStore } from "../store";
 import { Masonry, RowCard } from "../components/cards";
+import type { DirectoryEntry } from "../types";
 import { InplaceSearch } from "../components/InplaceSearch";
 import { Empty, Img } from "../components/ui";
 import { IBack, IChevR, IGlobe, IGrid, ISearch, ITrophy } from "../icons";
@@ -319,6 +320,16 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
   const [searching, setSearching] = useState(false);
   const [serverSort, setServerSort] = useState<(typeof CHANNEL_SORTS)[number]["value"]>("latest");
   const [originalCate, setOriginalCate] = useState<(typeof ORIGINAL_CATES)[number]["value"]>("all");
+  /* 二级目录（missav 的「女优」「类别」）：站点上这两页只是目录，
+   * 要先选中一个条目才进视频列表。 */
+  const [directories, setDirectories] = useState<DirectoryEntry[]>([]);
+  /* 当前选中的条目（`<目录>/<条目>`），空串表示还停在目录选择页 */
+  const [picked, setPicked] = useState("");
+  const effectiveCate = picked || cate;
+  /* 选中条目后标题显示条目名（`女优` → 具体女优名）。
+     选中后 `directories` 会被清空，所以名称在点击时就记下来。 */
+  const [pickedName, setPickedName] = useState("");
+  const directoryLabel = pickedName || directories.find((d) => d.id === picked)?.name || name;
   const [pageItems, setPageItems] = useState<VideoCard[][]>([]);
   const items = pageItems.flat();
   const [page, setPage] = useState(0);
@@ -340,12 +351,33 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
     setLoading(true);
     try {
       const next = reset ? 1 : page + 1;
-      const res = isTp || protocol === "missav"
-        ? await api.category(cate, next, 20)
-        : cate === "original"
-          ? await api.originalVideos(originalCateOverride, next, 20, originalSort(originalCateOverride))
-          : await api.category(cate, next, 20, sortOverride);
+      /* missav 的二级目录（女优 / 类别）只有 `api.category` 会返回 `directories`。
+         这里把返回类型放宽，任何分支拿到目录都按目录处理——不要依赖
+         `protocol === "missav"` 这个判断：协议信息还没到时它会是默认值，
+         目录就会被当成空列表，界面上只剩「共 0 部」。 */
+      type CatResult = {
+        items: VideoCard[];
+        pagination: { page: number; pages: number; size: number; total: number };
+        directories?: DirectoryEntry[];
+      };
+      const res: CatResult =
+        protocol === "missav" || isTp
+          ? await api.category(effectiveCate, next, 20)
+          : cate === "original"
+            ? await api.originalVideos(originalCateOverride, next, 20, originalSort(originalCateOverride))
+            : await api.category(cate, next, 20, sortOverride);
+      const dirs = res.directories;
       if (seq !== requestSeq.current) return;
+      // 目录页：只收条目，不进视频网格
+      if (dirs?.length) {
+        setDirectories(dirs);
+        setPageItems([]);
+        setPage(1);
+        setPages(1);
+        setErr(null);
+        return;
+      }
+      setDirectories([]);
       setPageItems((prev) => {
         const base = reset ? [] : prev;
         const seen = new Set(base.flat().map((x) => x.id));
@@ -384,7 +416,7 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
     void loadMore(true, originalSort(value), value);
   };
 
-  useEffect(() => { void loadMore(true); /* eslint-disable-next-line */ }, []);
+  useEffect(() => { void loadMore(true); /* eslint-disable-next-line */ }, [effectiveCate]);
   useEffect(() => {
     const el = sentinel.current;
     if (!el) return;
@@ -401,8 +433,14 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
           <button onClick={onBack} className="w-10 h-10 rounded-full flex items-center justify-center text-on hover:bg-s3 pressable"><IBack size={20} /></button>
           <span className="w-[40px] h-[40px] rounded-(--r-sm) bg-pc text-on-pc flex items-center justify-center"><IGrid size={21} strokeWidth={1.9} /></span>
           <div className="flex-1 min-w-0">
-            <div className="text-[17px] font-bold text-on leading-tight">{name}</div>
-            <div className="text-[10.5px] text-mut">共 {items.length} 部 · 已加载 {page}/{Math.max(pages, 1)} 页</div>
+            <div className="text-[17px] font-bold text-on leading-tight">
+              {picked ? directoryLabel : name}
+            </div>
+            <div className="text-[10.5px] text-mut">
+              {directories.length && !items.length
+                ? `${directories.length} 个条目 · 选一个查看`
+                : `共 ${items.length} 部 · 已加载 ${page}/${Math.max(pages, 1)} 页`}
+            </div>
           </div>
           <button onClick={() => setSearching(true)} aria-label={cate === "original" ? "搜索原创" : "搜索短剧"} className="w-9 h-9 shrink-0 rounded-full flex items-center justify-center text-on hover:bg-s3 pressable"><ISearch size={19} /></button>
         </div>
@@ -413,6 +451,14 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
                 className={`px-4 h-8 rounded-(--r-ctl) text-[12px] font-semibold pressable ${originalCate === s.value ? "tonal text-on-sec" : "bg-s3 text-mut"}`}
                 style={originalCate === s.value ? { background: "var(--p-sec)", color: "var(--p-primary)" } : undefined}>{s.label}</button>
             ))}
+          </div>
+        )}
+        {picked && (
+          <div className="px-4 pb-2">
+            <button onClick={() => { setPicked(""); setPickedName(""); setPageItems([]); setPage(0); setPages(1); }}
+              className="flex items-center gap-1.5 h-8 px-3 rounded-(--r-ctl) bg-s3 text-[12px] font-semibold text-mut pressable">
+              <IBack size={14} />返回{name}
+            </button>
           </div>
         )}
         {/* 只有黄果 AI 有服务端排序；thePorny / missav123 的分类页在站点上就是纯列表 */}
@@ -427,7 +473,17 @@ export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: 
         )}
       </div>
       <div className="flex-1 scroll-y px-4 pt-3 pb-8">
-        {items.length ? (
+        {directories.length && !items.length ? (
+          /* 二级目录：女优 / 类别 —— 站点这两页本身没有视频，必须先选条目 */
+          <div className="grid grid-cols-2 gap-2">
+            {directories.map((d) => (
+              <button key={d.id} onClick={() => { setPickedName(d.name); setPicked(d.id); setPageItems([]); setPage(0); setPages(1); }}
+                className="h-11 px-3 rounded-(--r-sm) bg-s2 text-[12.5px] font-medium text-on text-left truncate pressable">
+                {d.name}
+              </button>
+            ))}
+          </div>
+        ) : items.length ? (
           <Masonry videos={items} wide={wide} onOpen={(v) => push({ kind: "feed", videoIds: items.map((x) => x.id), index: items.findIndex((x) => x.id === v.id), title: name })} />
         ) : err ? (
           <Empty icon={<IGrid size={26} />} title="加载失败" sub={err} action="重试" onAction={() => void loadMore(true)} />

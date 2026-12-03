@@ -240,16 +240,23 @@ export function Img({ src, alt = "", className = "", eager = false, raw = false,
 
   if (fit === "natural") {
     /* 自然比例：图片按自身宽高比撑满容器宽度，父级不设固定高度。
-       占位/失败态用 16:9 顶住，避免加载完成瞬间的布局跳动。 */
+     *
+     * **加载中必须有占位高度。** `h-auto` 的图片在下载完成前高度是 0，如果外层
+     * 也不给比例，整张卡会塌成一行标题——用户看到的就是「分类第一页十来张全都
+     * 没有缩略图」，而图片其实在后台正常返回。所以未加载时外层顶一个 16:9 的
+     * 占位框，`onLoad` 之后才交给图片自己的比例。
+     * （顺带：有了真实高度，`loading="lazy"` 才能正常判断可见性。） */
+    const placeholder = !ok;
     return (
-      <div className={`relative w-full ${className}`}>
-        {!base ? <div className="w-full" style={{ aspectRatio: "16 / 9" }} /> : (
+      <div className={`relative w-full overflow-hidden ${className}`}
+        style={placeholder ? { aspectRatio: "16 / 9" } : undefined}>
+        {!base ? <div className="absolute inset-0 bg-s3" /> : (
           <img src={url} alt={alt} loading={eager ? "eager" : "lazy"}
             onLoad={onLoad} onError={onError}
             className={`block w-full h-auto ${fade}`} draggable={false} />
         )}
-        {!ok && !err && base ? <div className="absolute inset-0 shimmer" /> : null}
-        {err && <div className="absolute inset-0 bg-s3" style={{ aspectRatio: "16 / 9" }} />}
+        {placeholder && <div className="absolute inset-0 shimmer" />}
+        {err && <div className="absolute inset-0 bg-s3" />}
       </div>
     );
   }

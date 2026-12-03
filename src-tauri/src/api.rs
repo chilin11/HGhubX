@@ -596,10 +596,36 @@ async fn missav_home(page: u32) -> Result<Value, String> {
 
 /// 分类：站点把分类入口写成 `/dmNNN/<lang>/<tail>`，前缀会变，
 /// 所以先抓首页解析出真实路径再翻页。
-async fn missav_category(tail: &str, page: u32) -> Result<Value, String> {
+/// 分类页。`cate` 有两种形态：
+///
+/// - 一级：`release` / `new` / … → 直接是视频列表；
+/// - 二级：`actresses/<名称>` / `genres/<名称>` → 具体女优 / 类别的视频列表。
+///
+/// `/cn/actresses`、`/cn/genres` 本身只是**目录页**（实测 0 张视频卡），
+/// 所以二级路径直接由前端拼好传进来，不用再抓一次目录页。
+async fn missav_category(cate: &str, page: u32) -> Result<Value, String> {
+    // 二级分类：`<目录>/<条目>`，条目已经是 URL 编码的路径段
+    if let Some((tail, item)) = cate.split_once('/') {
+        let path = crate::missav::directory_path(tail, item)
+            .ok_or_else(|| format!("分类路径无效：{cate}"))?;
+        return missav_list(&crate::missav::page_path(&path, page), page).await;
+    }
     let home = missav_html(crate::missav::HOME_PATH).await?;
-    let base = crate::missav::category_path(&home, tail)
-        .ok_or_else(|| format!("站点上找不到分类「{tail}」（首页结构可能已变）"))?;
+    let base = crate::missav::category_path(&home, cate)
+        .ok_or_else(|| format!("站点上找不到分类「{cate}」（首页结构可能已变）"))?;
+    // 一级目录（actresses / genres）没有视频列表，明确告诉前端去列条目
+    if crate::missav::is_directory(cate) {
+        let html = missav_html(&base).await?;
+        let items: Vec<Value> = crate::missav::parse_directory(&html, cate)
+            .into_iter()
+            .map(|(id, name)| json!({ "id": format!("{cate}/{id}"), "name": name }))
+            .collect();
+        return Ok(json!({
+            "items": [],
+            "pagination": { "page": 1, "pages": 1, "size": 0, "total": 0 },
+            "directories": items,
+        }));
+    }
     missav_list(&crate::missav::page_path(&base, page), page).await
 }
 

@@ -26,6 +26,9 @@ export type VideoCard = {
 export type Pagination = { page: number; pages: number; size: number; total: number };
 export type Paged<T> = { items: T[]; pagination: Pagination };
 
+/** 二级分类的目录条目（missav 的「女优」「类别」：先列条目，再列视频）。 */
+export type DirectoryEntry = { id: string; name: string };
+
 export type Episode = { ep_num: number; title: string; duration: number; status: number };
 
 /** 视频 id：两种源可能给数字或字符串，落库与比较一律用字符串。 */

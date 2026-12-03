@@ -218,6 +218,68 @@ mod tests {
         assert!(fail.is_empty(), "并发下 {} 张封面失败", fail.len());
     }
 
+    /// 分类第 1 页的封面：用户报「每个分类第一页十来张都看不到缩略图」。
+    ///
+    /// 手动跑：`cargo test --lib -- --ignored missav_http::tests::live_category_first_page_covers -- --nocapture`
+    #[tokio::test]
+    #[ignore = "联网测试：请求真实站点，手动用 --ignored 运行"]
+    async fn live_category_first_page_covers() {
+        let home = get_html(crate::missav::HOME_PATH).await.expect("首页");
+        for tail in ["release", "new", "chinese-subtitle", "uncensored-leak"] {
+            let Some(base) = crate::missav::category_path(&home, tail) else {
+                println!("{tail}: 首页没有这个分类路径");
+                continue;
+            };
+            let path = crate::missav::page_path(&base, 1);
+            let html = get_html(&path).await.expect("分类页");
+            let items = crate::missav::parse_list(&html);
+            let mut ok = 0;
+            let mut fail = Vec::new();
+            for item in &items {
+                let url = item["cover"].as_str().unwrap_or_default();
+                match crate::media::load_image(url).await {
+                    Ok((kind, bytes)) if kind.starts_with("image/") && bytes.len() > 2000 => ok += 1,
+                    Ok((kind, bytes)) => fail.push(format!("{url} → {kind} {}B", bytes.len())),
+                    Err(e) => fail.push(format!("{url} → {e}")),
+                }
+            }
+            println!("{tail:18} 卡片 {:2} 张，封面 {ok} 成功，{} 失败", items.len(), fail.len());
+            for f in &fail {
+                println!("   失败：{f}");
+            }
+            assert!(fail.is_empty(), "{tail} 第 1 页有 {} 张封面失败", fail.len());
+        }
+    }
+
+    /// 二级目录：女优 / 类别先列条目，选中条目后必须是视频列表。
+    ///
+    /// 手动跑：`cargo test --lib -- --ignored missav_http::tests::live_directories -- --nocapture`
+    #[tokio::test]
+    #[ignore = "联网测试：请求真实站点，手动用 --ignored 运行"]
+    async fn live_directories() {
+        let home = get_html(crate::missav::HOME_PATH).await.expect("首页");
+        for tail in ["actresses", "genres"] {
+            let base = crate::missav::category_path(&home, tail)
+                .unwrap_or_else(|| panic!("首页找不到 {tail} 的路径"));
+            println!("{tail} 路径 = {base}");
+            let html = get_html(&base).await.expect("目录页");
+            let entries = crate::missav::parse_directory(&html, tail);
+            assert!(!entries.is_empty(), "{tail} 目录页应有条目");
+            println!("  {} 个条目，前 5：{:?}", entries.len(),
+                entries.iter().take(5).map(|(_, n)| n.as_str()).collect::<Vec<_>>());
+            assert!(!entries.iter().any(|(id, _)| id.eq_ignore_ascii_case("ranking")),
+                "{tail} 目录不该含导航项 ranking");
+
+            // 选中第一个条目 → 必须是视频列表
+            let (item, name) = &entries[0];
+            let path = crate::missav::directory_path(tail, item).expect("条目路径");
+            let list = get_html(&path).await.expect("条目视频页");
+            let cards = crate::missav::parse_list(&list);
+            println!("  选中「{name}」→ {path} → {} 张卡", cards.len());
+            assert!(!cards.is_empty(), "{tail}/{name} 应有视频卡");
+        }
+    }
+
     /// 全链路：首页 → 分类 → 搜索 → 详情 → 播放列表 → 分片。
     ///
     /// 手动跑：`cargo test --lib -- --ignored missav_http::tests::live_end_to_end -- --nocapture`

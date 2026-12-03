@@ -49,11 +49,11 @@ try {
   const cats = await page.getByRole("button").evaluateAll((els) =>
     els.map((e) => e.textContent?.trim() || "").filter((t) => t && !t.includes("视频源")),
   );
-  const expected = ["新作上市", "最近更新", "中文字幕", "无码流出"];
+  const expected = ["新作上市", "最近更新", "中文字幕", "无码流出", "女优", "类别"];
   for (const name of expected) {
     assert(cats.some((t) => t.includes(name)), `缺少分类「${name}」，实际=${JSON.stringify(cats)}`);
   }
-  report.passed.push("分类：后端下发的 4 个站点分类全部出现");
+  report.passed.push("分类：后端下发的 6 个站点分类全部出现（含二级目录 女优 / 类别）");
 
   const body = await page.locator("body").innerText();
   for (const [word, why] of [["吃瓜", "没有帖子"], ["专题", "没有专题"], ["标签", "没有标签"], ["排行榜", "没有榜单"]]) {
@@ -200,6 +200,43 @@ try {
   });
   assert(fit !== "cover", `封面不能裁切（object-cover），实际 ${fit}`);
   report.passed.push("卡片：单片源图归图字归字，标题在图下不占封面，封面不裁切");
+
+  /* ── 9. 图片未加载时卡片不能塌 ──
+   *
+   * `fit="natural"` 的图片在下载完成前高度是 0；外层若不顶一个占位框，整张卡会
+   * 塌成一行标题——用户看到的就是「分类第一页十来张全都没有缩略图」，而图片其实
+   * 在后台正常返回。这里在图片还没回来时量一次卡片高度。 */
+  await page.goto(`${origin}tests/missav-source.html`);
+  await page.waitForFunction(() => document.querySelectorAll(".grid > div").length > 0);
+  const collapsed = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll(".grid > div")];
+    const heights = cards.map((c) => Math.round(c.getBoundingClientRect().height));
+    return { heights, zero: heights.filter((h) => h < 40).length, n: heights.length };
+  });
+  assert(collapsed.n > 0, "首页应有卡片");
+  assert.equal(collapsed.zero, 0,
+    `图片未加载时卡片不能塌成一行（高度 ${JSON.stringify(collapsed.heights)}）`);
+  report.passed.push("卡片：图片未加载时保留占位高度，不会塌成一行标题");
+
+  /* ── 10. 女优 / 类别是二级目录 ──
+   *
+   * 站点上 `/cn/actresses`、`/cn/genres` 只是目录页（实测 0 张视频卡），
+   * 必须先列条目、选中后再拉视频。之前直接当视频列表抓，结果「打不开」。 */
+  await open("category");
+  // 进「女优」分类
+  await page.getByText("女优", { exact: true }).first().click();
+  await page.waitForFunction(() => document.body.innerText.includes("波多野結衣"), null, { timeout: 10000 });
+  const dirText = await page.locator("body").innerText();
+  assert(dirText.includes("个条目"), `目录页应提示条目数，实际：${dirText.slice(0, 120)}`);
+  // 选中条目 → 必须是视频列表
+  await page.getByText("波多野結衣", { exact: true }).first().click();
+  await page.waitForFunction(() => document.querySelectorAll(".grid > div").length > 0, null, { timeout: 10000 });
+  const pickedArgs = await page.evaluate(() => window.missavFixture.categoryArgs.at(-1));
+  /* 条目 id 形如 `dm289/<URL 编码名称>`：每条各自带分站前缀，
+     后端据此拼出 `/dm289/cn/actresses/<名称>`。 */
+  assert(/^dm\d+\//.test(String(pickedArgs.cate)),
+    `选中条目后应请求二级分类（dmNNN/<条目>），实际 ${pickedArgs.cate}`);
+  report.passed.push("目录：女优 / 类别先列条目，选中后进视频列表（不再「打不开」）");
 
   /* ── 8. 没有任何上游请求与页面异常 ── */
   assert.deepEqual(report.external, [], `不应有真实上游请求：${JSON.stringify(report.external)}`);

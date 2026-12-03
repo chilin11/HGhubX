@@ -22,6 +22,9 @@ const CATEGORIES = [
   { id: "new", name: "最近更新" },
   { id: "chinese-subtitle", name: "中文字幕" },
   { id: "uncensored-leak", name: "无码流出" },
+  /* 这两个是二级目录：站点上本身没有视频，要先选条目 */
+  { id: "actresses", name: "女优" },
+  { id: "genres", name: "类别" },
 ];
 
 const M3U8 = "https://media.fixture.invalid/theporny/index.m3u8";
@@ -109,6 +112,18 @@ Object.assign(window, {
           return Promise.resolve(paged(Number(args.page) || 1));
         case "api_category":
           fixture.categoryArgs.push({ cate: args.cate, page: args.page, sort: args.sort });
+          /* 二级目录：`actresses` / `genres` 本身只是目录页，站点上 0 张视频卡，
+             必须先返回条目让用户选。选中后 cate 变成 `<目录>/<条目>`。 */
+          if (args.cate === "actresses" || args.cate === "genres") {
+            return Promise.resolve({
+              items: [],
+              pagination: { page: 1, pages: 1, size: 0, total: 0 },
+              directories: [
+                { id: "dm289/%E6%B3%A2%E5%A4%9A%E9%87%8E%E7%B5%90%E8%A1%A3", name: "波多野結衣" },
+                { id: "dm6681/%E5%A4%A7%E6%A7%BB%E3%81%B2%E3%81%B3%E3%81%8D", name: "大槻ひびき" },
+              ],
+            });
+          }
           return Promise.resolve(paged(Number(args.page) || 1));
         case "api_video":
           return Promise.resolve(detail(String(args.id)));

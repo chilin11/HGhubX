@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { tracePlayback } from "./playbackDiagnostics";
 import type {
-  CommentPage, Detail, HotWord, Paged, PlayInfo, Post, PostCategory, RankItem, TagGroup, TopicCard, TopicDetail, User, UserProfile, VideoCard,
+  CommentPage, Detail, DirectoryEntry, HotWord, Paged, PlayInfo, Post, PostCategory, RankItem, TagGroup, TopicCard, TopicDetail, User, UserProfile, VideoCard,
 } from "./types";
 
 /* ── 运行环境 ───────────────────────────────────────────── */
@@ -181,8 +181,11 @@ export const api = {
   tags: () => call<{ categories: TagGroup[] }>("api_tags"),
   tagVideos: (tag: string, page = 1, size = 20) =>
     call<Paged<VideoCard>>("api_tag_videos", { tag, page, size }).then(asPaged),
+  /** 分类页。missav 的「女优 / 类别」是二级目录：这一层返回 `directories`，
+   *  前端据此先列条目，选中后再用 `<目录>/<条目>` 请求真正的视频列表。 */
   category: (cate: string, page = 1, size = 20, sort?: string) =>
-    call<Paged<VideoCard>>("api_category", { cate, page, size, sort: sort ?? null }).then(asPaged),
+    call<Paged<VideoCard> & { directories?: DirectoryEntry[] }>("api_category", { cate, page, size, sort: sort ?? null })
+      .then((r) => ({ ...asPaged(r), directories: r?.directories })),
   originalVideos: (cate: string, page = 1, size = 20, sort?: string) =>
     call<Paged<VideoCard>>("api_original_videos", { cate, page, size, sort: sort ?? null }).then(asPaged),
   rank: (kind: "hot" | "recommend" | "potential") =>

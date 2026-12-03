@@ -395,6 +395,20 @@ Activity，隐藏 WebView 方案在手机上根本跑不起来。纯 Rust 通道
 新作上市 `release` / 最近更新 `new` / 中文字幕 `chinese-subtitle` /
 无码流出 `uncensored-leak` / 女优 `actresses` / 类别 `genres`。
 
+**「女优」和「类别」是两级目录，不是视频列表。** 站点上 `/cn/actresses`、
+`/cn/genres` 只是目录页（实测 **0 张视频卡**），必须先列条目、选中后再拉视频：
+
+| 层级 | 路径 | 内容 |
+| --- | --- | --- |
+| 一级 | `/cn/actresses` | 24 个女优条目 |
+| 一级 | `/cn/genres` | 37 个类别条目 |
+| 二级 | `/dm289/cn/actresses/<名称>` | 12 张视频卡 |
+| 二级 | `/cn/genres/VR` | 10 张视频卡 |
+
+注意每个条目**各自带一个不同的** `dmNNN` 前缀（`dm289`、`dm6681`、`dm352`…），
+所以不能统一拼，必须把条目自己的前缀保留下来。`api_category` 对一级目录返回
+`directories` 字段，前端据此先渲染条目网格，选中后用 `dmNNN/<条目>` 再请求一次。
+
 ## 三处容易踩的坑
 
 **① 卡片切分不能全局正则。** 首页侧栏也有 `/cn/vip`、`/cn/actresses` 这类链接，
