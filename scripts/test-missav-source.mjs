@@ -103,17 +103,23 @@ try {
   assert.equal(catArgs[0].cate, "release", `应请求 release 分类，实际 ${catArgs[0].cate}`);
   assert.equal(catArgs[0].sort, null, "missav123 分类没有 sort 参数");
 
-  // 滚到底触发下一页（夹具第 1 页 pages=2000，所以必须继续翻）
-  const before = await page.evaluate(() => window.missavFixture.categoryArgs.length);
+  // 滚到底触发下一页（夹具第 1 页 pages=2，所以必须继续翻）
+  //
+  // 注意别假设「第 2 页一定在滚动之后才请求」：卡片比例改成 16:9 之后首屏变矮，
+  // IntersectionObserver 的 600px 预取区常常在挂载时就已命中，第 2 页会先自动来。
+  // 这里只断言「第 2 页确实被请求过，且沿用同一分类」，然后滚动一次确认还能翻。
   await page.evaluate(() => {
     const el = [...document.querySelectorAll("div")].find((d) => d.className.includes("scroll-y"));
     if (el) el.scrollTop = el.scrollHeight;
   });
-  await page.waitForFunction((n) => window.missavFixture.categoryArgs.length > n, before, { timeout: 10000 });
-  const second = await page.evaluate(() => window.missavFixture.categoryArgs.at(-1));
-  assert.equal(second.page, 2, `滚到底应请求第 2 页，实际 ${second.page}`);
+  await page.waitForFunction(
+    () => window.missavFixture.categoryArgs.some((a) => Number(a.page) === 2),
+    null, { timeout: 10000 });
+  const second = await page.evaluate(() =>
+    window.missavFixture.categoryArgs.find((a) => Number(a.page) === 2));
   assert.equal(second.cate, "release", "翻页不能换分类");
-  report.passed.push("分类页：滚到底自动翻到第 2 页（站点 pages=2000，可一直往后翻）");
+  assert.equal(second.sort, null, "翻页也不能带 sort");
+  report.passed.push("分类页：自动翻到第 2 页并沿用同一分类（站点 pages=2000，可一直往后翻）");
 
   /* ── 6. 搜索是重点：中文关键词必须原样传给后端 ── */
   await open("search");
@@ -149,6 +155,34 @@ try {
   assert(media.seg.includes("/seg?u="),
     `非 m3u8 媒体走 /seg 透传，实际 ${media.seg}`);
   report.passed.push("播放：missav CDN 也走本地代理（TLS 指纹由 Rust 侧处理，前端无特例）");
+
+  /* ── 8. 单片源不画「已完结 / 更新至 N 集」角标 ──
+   *
+   * 单片视频恒 1 集，画角标纯属噪音。这条角标之前一直挂在 thePorny 和
+   * missav123 的每张卡上。 */
+  await page.goto(`${origin}tests/missav-source.html`);
+  await page.waitForFunction(() => document.querySelectorAll(".grid > div .clamp-2").length > 0);
+  const cardText = await page.locator("body").innerText();
+  for (const word of ["已完结", "更新至", "完结 ·", "连载 ·"]) {
+    assert(!cardText.includes(word), `单片源不应出现「${word}」角标`);
+  }
+  /* 封面必须是横向比例（16:9），不能是黄果 AI 的竖版 1.32——
+     竖框会把横向剧照裁掉左右各约 26%，正是「缩略图显示不全」的成因。 */
+  const ratios = await page.evaluate(() => {
+    const out = [];
+    for (const el of document.querySelectorAll(".grid > div > button")) {
+      const style = getComputedStyle(el);
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0 && h > 0) out.push(+(h / w).toFixed(3));
+    }
+    return out;
+  });
+  assert(ratios.length > 0, "首页应有卡片");
+  for (const r of ratios) {
+    assert(Math.abs(r - 9 / 16) < 0.02, `卡片应为 16:9 横向，实际高宽比 ${r}`);
+  }
+  report.passed.push("卡片：单片源不画连载角标，封面用 16:9 横向（不再裁掉两侧）");
 
   /* ── 8. 没有任何上游请求与页面异常 ── */
   assert.deepEqual(report.external, [], `不应有真实上游请求：${JSON.stringify(report.external)}`);

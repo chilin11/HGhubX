@@ -176,12 +176,13 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         if (autoPlay) activity.play("manifest_autoplay", true);
       });
       hls.on(Hls.Events.FRAG_BUFFERED, () => { recoverCountRef.current = 0; });
+      /* 非致命错误**不能**一律 `startLoad()`（与 Player.tsx 同一处修正）：
+       * 对每条 `FRAG_LOAD_ERROR` 都重置加载器会让同一个分片被无限重发，形成自激
+       * 循环，主线程被 frag 事件占满。分片失败交给 hls.js 内建重试 + 退避，
+       * 这里只处理它不会自愈的缓冲区卡死。 */
       hls.on(Hls.Events.ERROR, (_e, data) => {
         if (!data.fatal) {
-          if (
-            data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
-            data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR
-          ) {
+          if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) {
             try { hls.startLoad(video.currentTime || -1); } catch { /* ignore */ }
           }
           return;

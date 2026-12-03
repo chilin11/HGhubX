@@ -108,12 +108,18 @@ export default function Player({
         recoverCountRef.current = 0;
         setErrMsg("");
       });
+      /* 非致命错误**不能**一律 `startLoad()`。
+       *
+       * hls.js 自己会按 `fragLoadingMaxRetry` 重试分片；我们再对每条
+       * `FRAG_LOAD_ERROR` 调一次 `startLoad()`，等于把加载器重置后立刻重发同一个
+       * 分片，形成自激循环：实测一次卡顿 20 秒内刷出约 1.3 万条 frag 事件，主线程
+       * 被占满，连 `setInterval` 心跳都挤不进去，`seek.timeout` 永远不触发。
+       *
+       * 现在只处理 hls.js 不会自愈的那一种（缓冲区卡死），分片失败交给它的内建
+       * 重试 + 退避。 */
       hls.on(Hls.Events.ERROR, (_e, data) => {
         if (!data.fatal) {
-          if (
-            data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
-            data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR
-          ) {
+          if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) {
             try { hls.startLoad(video.currentTime || -1); } catch { /* ignore */ }
           }
           return;

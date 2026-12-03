@@ -387,6 +387,8 @@ Activity，隐藏 WebView 方案在手机上根本跑不起来。纯 Rust 通道
 | 分类路径 | `/dm635/cn/release?page=N`（`dmNNN` 前缀会变，必须从首页解析） |
 | 分页上限 | 2000 页（实测 page=50 仍有内容） |
 | 搜索 | `/cn/search/<关键词>?page=N`，**支持中文**直接放路径 |
+| 卡片标题 | 卡片块尾部 `<a …alt="<slug>"…>标题</a>` 的正文（不是 `img` 的 alt） |
+| 详情标签 | `/cn/genres/<名称>` 与 `/cn/actresses/<名称>`，名称是 URL 编码的中文 |
 | 详情播放地址 | HTML 里**没有** m3u8；由 `<uuid>/seek/_0.jpg` 推出 `https://c.surrit.com/<uuid>/playlist.m3u8` |
 
 分类清单（[`missav::CATEGORIES`](../src-tauri/src/missav.rs)）：
@@ -405,7 +407,18 @@ Activity，隐藏 WebView 方案在手机上根本跑不起来。纯 Rust 通道
 「到底了」，正是用户要的「一直不断往后翻页」的反面。
 测试 `short_page_still_reports_next_page` 锁死了这条。
 
-**③ 首页没有固定分区。** thePorny 首页有 5 个内容池（`home_recent` 等），
+**③ 封面是横向的，卡片框也必须是横向。** 实测：missav 的 `cover-t.jpg` 是
+330×222、`cover-n.jpg` 是 800×537；thePorny 的 `thumbnails[0]`（`tp.*` 主机上的
+WebP）是 700×389。黄果 AI 那种 1.32 的竖框会把横向剧照左右各裁掉约 26%，
+标题和人脸正好落在被裁掉的部分——这就是「缩略图显示不全」。
+
+所以 `cards.tsx` 里按源分比例：黄果 AI 用 `1.32`，thePorny / missav123 用 `9/16`。
+
+**④ 单片源不画「连载 / 已完结」角标。** 两个源都是单片，`episode_count` 恒 1，
+角标只会显示「已完结」这种没意义的信息。`protocol.ts` 的 `CAPS.serial`
+标记「这个源有没有连载概念」，卡片据此决定画不画。
+
+**⑤ 首页没有固定分区。** thePorny 首页有 5 个内容池（`home_recent` 等），
 missav123 的首页每次都在变，没有这套分区。所以首页**不显示内容池 chip**，
 `api_feed` 也不带 `pool`。测试 `missav-source` 里那条
 「missav123 首页不应有内容池」就是防这个回归。

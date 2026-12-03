@@ -109,6 +109,46 @@ fn re_og_image() -> &'static Regex {
     &RE
 }
 
+/// 卡片标题：卡片块尾部 `<a class="text-second…" href="…/cn/<slug>">标题</a>`。
+///
+/// 站点列表页的 `<img alt="…">` 也带标题，但它属于封面图；这里取正文链接里的
+/// 文本，与页面显示一致。
+fn re_card_title() -> &'static Regex {
+    static RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?s)href="https://missav123\.com/[a-z]{2}/[a-z0-9\-_]+"\s*alt="[^"]*"\s*>\s*([^<]{1,400}?)\s*</a>"#)
+            .expect("card title")
+    });
+    &RE
+}
+
+/// 详情页的类型标签：`href="…/cn/genres/<名称>"`，名称是 URL 编码的中文。
+///
+/// 页头导航里也有一个 `genres` 入口（`/cn/genres`，无子路径）和一条
+/// `genres/VR` 的固定推荐位，后者是真标签，保留。
+fn re_genre() -> &'static Regex {
+    static RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"href="https://missav123\.com/(?:dm\d+/)?[a-z]{2}/genres/([^"/]{1,40})""#)
+            .expect("genre")
+    });
+    &RE
+}
+
+/// 详情页的女优：`href="…/cn/actresses/<名称>"`；排除 `actresses/ranking` 这类导航。
+fn re_actress() -> &'static Regex {
+    static RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"href="https://missav123\.com/(?:dm\d+/)?[a-z]{2}/actresses/([^"/]{1,80})""#)
+            .expect("actress")
+    });
+    &RE
+}
+
+/// URL 编码的路径段 → 可显示文本。
+fn decode_segment(raw: &str) -> String {
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8_lossy()
+        .to_string()
+}
+
 fn re_og_title() -> &'static Regex {
     static RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r#"property="og:title"\s+content="([^"]*)""#).expect("og title")
@@ -117,12 +157,19 @@ fn re_og_title() -> &'static Regex {
 }
 
 /// 卡片 → 前端 `VideoCard`。
-fn to_card(slug: &str, cover: &str, duration: Option<&str>) -> Value {
+///
+/// `title` 是卡片正文里的完整标题；拿不到时退回编号（`DLDSS-576`），
+/// 总比空白强。
+fn to_card(slug: &str, cover: &str, duration: Option<&str>, title: Option<&str>) -> Value {
+    let clean = title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'"))
+        .unwrap_or_else(|| slug.to_uppercase());
     json!({
         "id": slug,
-        "title": slug.to_uppercase(),
+        "title": clean,
         "cover": cover,
-        // 站点列表页只给编号，标题正文要进详情才有；这里用编号占位
         "description": "",
         "tags": [],
         "score": 0,
@@ -170,7 +217,9 @@ pub fn parse_list(html: &str) -> Vec<Value> {
             .captures_iter(block)
             .map(|c| c[1].to_string())
             .next();
-        out.push(to_card(&slug, &cover, duration.as_deref()));
+        // 标题：块内正文链接的文本；没有就退回编号
+        let title = re_card_title().captures(block).map(|c| c[1].to_string());
+        out.push(to_card(&slug, &cover, duration.as_deref(), title.as_deref()));
     }
 
     // 兜底：有些页面结构（例如搜索结果）没有 `thumbnail group` 包裹，
@@ -190,7 +239,7 @@ pub fn parse_list(html: &str) -> Vec<Value> {
             if !seen.insert(slug.clone()) {
                 continue;
             }
-            out.push(to_card(&slug, &cover, None));
+            out.push(to_card(&slug, &cover, None, None));
         }
     }
 
@@ -212,6 +261,34 @@ pub fn parse_detail(html: &str, slug: &str) -> Value {
         .map(|c| c[1].to_string())
         .unwrap_or_default();
 
+    // 标签 = 类型 + 女优（站点没有单独的 tag 字段，这两类就是它的分类维度）。
+    // 顺序按页面出现顺序，去重后最多 6 个，避免详情页标签条过长。
+    let mut tags: Vec<String> = Vec::new();
+    let mut push = |name: String| {
+        let name = name.trim().to_string();
+        if !name.is_empty() && !tags.iter().any(|t| *t == name) && tags.len() < 6 {
+            tags.push(name);
+        }
+    };
+    for cap in re_actress().captures_iter(html) {
+        let raw = &cap[1];
+        if raw.eq_ignore_ascii_case("ranking") {
+            continue;
+        }
+        push(decode_segment(raw));
+    }
+    for cap in re_genre().captures_iter(html) {
+        push(decode_segment(&cap[1]));
+    }
+    let tag_links: Vec<Value> = tags
+        .iter()
+        .map(|t| {
+            let encoded: String =
+                url::form_urlencoded::byte_serialize(t.as_bytes()).collect();
+            json!({ "name": t, "url": format!("{ORIGIN}/cn/search/{encoded}") })
+        })
+        .collect();
+
     let uuid = re_sprite_uuid().captures(html).map(|c| c[1].to_string());
 
     let (video_url, m3u8s) = match &uuid {
@@ -227,8 +304,8 @@ pub fn parse_detail(html: &str, slug: &str) -> Value {
         "title": title,
         "description": "",
         "cover": cover,
-        "tags": [],
-        "tag_links": [],
+        "tags": tags,
+        "tag_links": tag_links,
         "score": 0,
         "episode_count": 1,
         "total_episodes": 1,
@@ -448,6 +525,71 @@ mod tests {
         assert_eq!(sanitize_path("/cn/siro-5778").as_deref(), Some("/cn/siro-5778"));
         // 非法输入一律 None，绝不会被拼进请求地址
         assert!(sanitize_path("https://evil.example/x").is_none());
+    }
+
+    /// 卡片标题必须来自卡片正文，不能只剩编号。
+    #[test]
+    fn card_titles_come_from_the_card_body() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/missav-release.html");
+        let Ok(html) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let items = parse_list(&html);
+        assert!(!items.is_empty(), "真实分类页应解析出卡片");
+        let titled = items
+            .iter()
+            .filter(|c| {
+                let t = c["title"].as_str().unwrap_or("");
+                let id = c["id"].as_str().unwrap_or("");
+                t != id.to_uppercase() && t.chars().count() > 6
+            })
+            .count();
+        assert!(
+            titled * 2 >= items.len(),
+            "至少一半卡片应有真实标题，实际 {titled}/{}",
+            items.len()
+        );
+        // 标题里不能残留 HTML 实体或标签
+        for c in &items {
+            let t = c["title"].as_str().unwrap_or("");
+            assert!(!t.contains('<'), "标题不该含标签：{t}");
+            assert!(!t.contains("&amp;"), "实体应已解码：{t}");
+        }
+    }
+
+    /// 详情页要带出类型 / 女优标签，且不能把导航项（`actresses/ranking`）当标签。
+    #[test]
+    fn detail_tags_come_from_genres_and_actresses() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/missav-detail.html");
+        let Ok(html) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let d = parse_detail(&html, "siro-5778");
+        let tags: Vec<&str> = d["tags"]
+            .as_array()
+            .expect("tags")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!tags.is_empty(), "详情页应有标签");
+        assert!(tags.len() <= 6, "标签最多 6 个，实际 {}", tags.len());
+        // 导航项不能被当成标签
+        assert!(
+            !tags.iter().any(|t| t.eq_ignore_ascii_case("ranking")),
+            "导航项 ranking 不该进标签：{tags:?}"
+        );
+        // 中文标签必须已解码，不能还是 %E7%BE%8E…
+        assert!(
+            !tags.iter().any(|t| t.contains('%')),
+            "标签应已 URL 解码：{tags:?}"
+        );
+        assert_eq!(
+            d["tag_links"].as_array().map(|a| a.len()),
+            Some(tags.len()),
+            "tag_links 应与 tags 一一对应"
+        );
     }
 
     #[test]

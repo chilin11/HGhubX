@@ -142,6 +142,82 @@ mod tests {
         println!("首页 {} 字节", html.len());
     }
 
+    /// 封面：列表页拿到的每个 cover 地址都必须能取到真实 JPEG。
+    ///
+    /// 手动跑：`cargo test --lib -- --ignored missav_http::tests::live_covers -- --nocapture`
+    #[tokio::test]
+    #[ignore = "联网测试：请求真实站点，手动用 --ignored 运行"]
+    async fn live_covers() {
+        let home = get_html(crate::missav::HOME_PATH).await.expect("首页");
+        let items = crate::missav::parse_list(&home);
+        assert!(items.len() >= 10, "首页卡片太少：{}", items.len());
+        let mut ok = 0;
+        let mut fail = Vec::new();
+        for item in &items {
+            let url = item["cover"].as_str().unwrap_or_default();
+            if url.is_empty() {
+                fail.push("(空地址)".to_string());
+                continue;
+            }
+            match crate::media::load_image(url).await {
+                Ok((kind, bytes)) => {
+                    if kind.starts_with("image/") && bytes.len() > 2000 {
+                        ok += 1;
+                    } else {
+                        fail.push(format!("{url} → {kind} {}B", bytes.len()));
+                    }
+                }
+                Err(e) => fail.push(format!("{url} → {e}")),
+            }
+        }
+        println!("封面 {ok}/{} 成功", items.len());
+        for f in &fail {
+            println!("  失败：{f}");
+        }
+        assert!(fail.is_empty(), "{} 张封面失败", fail.len());
+    }
+
+    /// 并发封面：模拟列表页一屏几十张同时请求（前端就是这样打的）。
+    ///
+    /// 手动跑：`cargo test --lib -- --ignored missav_http::tests::live_covers_concurrent -- --nocapture`
+    #[tokio::test]
+    #[ignore = "联网测试：请求真实站点，手动用 --ignored 运行"]
+    async fn live_covers_concurrent() {
+        let mut urls = Vec::new();
+        for path in [crate::missav::HOME_PATH, "/cn/search/%E5%B7%A8%E4%B9%B3?page=1"] {
+            let html = get_html(path).await.expect("页面");
+            for item in crate::missav::parse_list(&html) {
+                let url = item["cover"].as_str().unwrap_or_default().to_string();
+                if !url.is_empty() && !urls.contains(&url) {
+                    urls.push(url);
+                }
+            }
+        }
+        println!("并发取 {} 张封面", urls.len());
+        let mut tasks = Vec::new();
+        for url in urls {
+            tasks.push(tokio::spawn(async move {
+                let r = crate::media::load_image(&url).await;
+                (url, r.map(|(k, b)| (k, b.len())))
+            }));
+        }
+        let mut ok = 0;
+        let mut fail = Vec::new();
+        for t in tasks {
+            let (url, r) = t.await.expect("join");
+            match r {
+                Ok((kind, n)) if kind.starts_with("image/") && n > 2000 => ok += 1,
+                Ok((kind, n)) => fail.push(format!("{url} → {kind} {n}B")),
+                Err(e) => fail.push(format!("{url} → {e}")),
+            }
+        }
+        println!("并发封面 {ok} 成功，{} 失败", fail.len());
+        for f in &fail {
+            println!("  失败：{f}");
+        }
+        assert!(fail.is_empty(), "并发下 {} 张封面失败", fail.len());
+    }
+
     /// 全链路：首页 → 分类 → 搜索 → 详情 → 播放列表 → 分片。
     ///
     /// 手动跑：`cargo test --lib -- --ignored missav_http::tests::live_end_to_end -- --nocapture`

@@ -86,7 +86,18 @@ try {
   // 核心诉求：thePorny 是浏览型站点，首页不能直接挂视频播放器
   const videoCount = await page.locator("video").count();
   assert.equal(videoCount, 0, `浏览型站点首页不应出现 <video>，实际 ${videoCount} 个`);
-  report.passed.push("首页：网格浏览、无 <video>、不自动播放");
+  /* 单片视频恒 1 集，「已完结 / 更新至 N 集」是噪音，thePorny 上不该出现。
+     封面是横向截图，卡片也必须是 16:9——竖框会把两侧各裁掉约 26%。 */
+  for (const word of ["已完结", "更新至", "完结 ·", "连载 ·"]) {
+    assert(!homeText.includes(word), `单片源不应出现「${word}」角标`);
+  }
+  const ratios = await page.evaluate(() =>
+    [...document.querySelectorAll(".grid > div > button")]
+      .filter((el) => el.clientWidth > 0 && el.clientHeight > 0)
+      .map((el) => +(el.clientHeight / el.clientWidth).toFixed(3)));
+  assert(ratios.length > 0, "首页应有卡片");
+  for (const r of ratios) assert(Math.abs(r - 9 / 16) < 0.02, `卡片应为 16:9 横向，实际 ${r}`);
+  report.passed.push("首页：网格浏览、无 <video>、不自动播放、无连载角标、封面 16:9");
 
   /* ── 4b. 分类页：不能出现「首页分区标题」伪装成的排序 ──
    *

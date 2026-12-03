@@ -45,12 +45,14 @@ export const CAPS: Record<Protocol, {
   comments: boolean;
   /** 支持登录（thePorny 的登录走站点自己的表单，本项目不接） */
   login: boolean;
+  /** 有「连载 / 已完结」这回事。单片源恒 1 集，画这个角标纯属噪音。 */
+  serial: boolean;
 }> = {
-  hg: { episodes: true, posts: true, ranks: true, topics: true, users: true, comments: true, login: true },
-  theporny: { episodes: false, posts: false, ranks: false, topics: false, users: false, comments: false, login: false },
+  hg: { episodes: true, posts: true, ranks: true, topics: true, users: true, comments: true, login: true, serial: true },
+  theporny: { episodes: false, posts: false, ranks: false, topics: false, users: false, comments: false, login: false, serial: false },
   /* missav123：单片浏览 + 搜索，没有帖子/榜单/专题/用户/评论/登录。
      分类是站点的固定路径（新作上市 / 最近更新 / 中文字幕 / 无码流出），可一直翻页。 */
-  missav: { episodes: false, posts: false, ranks: false, topics: false, users: false, comments: false, login: false },
+  missav: { episodes: false, posts: false, ranks: false, topics: false, users: false, comments: false, login: false, serial: false },
 };
 
 export const capsOf = (p: Protocol) => CAPS[p] ?? CAPS.hg;

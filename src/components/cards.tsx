@@ -1,21 +1,41 @@
 import React from "react";
 import { cover, fmt } from "../api";
+import { useCaps, useProtocolValue } from "../protocol";
 import type { VideoCard } from "../types";
 import { IHeartF, IPlayF } from "../icons";
 import { Img } from "./ui";
 
+/* 封面宽高比按源区分。
+ *
+ * 黄果 AI 是竖版短剧海报（约 3:4），所以卡片用 1.32 的竖框。
+ * thePorny 与 missav123 都是**单片视频**，封面是横向剧照：
+ *   missav  `cover-t.jpg` 实测 330×222、`cover-n.jpg` 800×537 —— 16:9 上下留黑边；
+ *   thePorny 的 `thumbnails[0]` 同样是横向截图。
+ * 把 16:9 塞进 1.32 的竖框，`object-cover` 会裁掉左右各约 26%，标题、人脸全在
+ * 被裁掉的区域里——这就是「缩略图显示不全」。所以竖框只留给黄果 AI。 */
+const CARD_RATIO: Record<string, number> = { hg: 1.32, theporny: 9 / 16, missav: 9 / 16 };
+
+/** 当前源用哪种封面比例。 */
+export function cardRatio(protocol: string) {
+  return CARD_RATIO[protocol] ?? CARD_RATIO.hg;
+}
+
 /* ——— 瀑布流卡片 ——— */
 export function WaterfallCard({ v, onOpen }: { v: VideoCard; onOpen: () => void }) {
-  const ratio = 1.32;
+  const caps = useCaps();
+  const ratio = cardRatio(useProtocolValue().protocol);
   return (
     <button onClick={onOpen}
       className="relative w-full overflow-hidden text-left bg-s1 elev-1 pressable block rounded-(--r-sm)"
       style={{ paddingTop: `${ratio * 100}%` }}>
       <Img src={v.cover} />
       <div className="absolute inset-x-0 bottom-0 h-3/5 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
-      <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md text-[9px] font-bold brand-grad elev-1">
-        {v.is_finished ? "已完结" : `更新至${v.episode_count}集`}
-      </span>
+      {/* 单片源恒 1 集，「已完结 / 更新至 1 集」都是噪音，直接不画 */}
+      {caps.serial && (
+        <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md text-[9px] font-bold brand-grad elev-1">
+          {v.is_finished ? "已完结" : `更新至${v.episode_count}集`}
+        </span>
+      )}
       <span className="absolute top-1.5 right-1.5 flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-black/45 backdrop-blur-sm text-[9px] font-semibold text-white/90">
         <IPlayF size={9} />{fmt(v.hot)}
       </span>
@@ -49,7 +69,8 @@ export function Masonry({ videos, onOpen, wide = false, gap = "gap-1" }: {
   );
 }
 
-/* 横向卡片角标：连载「连载 · 更新至 N 集」，完结「完结 · N 集」（N 取 total_episodes || episode_count） */
+/* 横向卡片角标：连载「连载 · 更新至 N 集」，完结「完结 · N 集」（N 取 total_episodes || episode_count）。
+ * 单片源没有「连载 / 完结」这回事，返回空串，调用方据此不渲染角标。 */
 export const rowBadge = (v: Pick<VideoCard, "is_finished" | "total_episodes" | "episode_count">) => {
   const n = v.total_episodes || v.episode_count;
   if (v.is_finished) return n ? `完结 · ${n} 集` : "完结";
@@ -58,14 +79,18 @@ export const rowBadge = (v: Pick<VideoCard, "is_finished" | "total_episodes" | "
 
 /* ——— 分类横向卡片 ——— */
 export function RowCard({ v, onOpen }: { v: VideoCard; onOpen: () => void }) {
+  const caps = useCaps();
+  const ratio = cardRatio(useProtocolValue().protocol);
   return (
     <button onClick={onOpen} className="w-[104px] shrink-0 text-left snap-start pressable group">
-      <div className="relative w-full rounded-(--r-sm) overflow-hidden bg-s1 elev-1" style={{ paddingTop: "133%" }}>
+      <div className="relative w-full rounded-(--r-sm) overflow-hidden bg-s1 elev-1" style={{ paddingTop: `${ratio * 100}%` }}>
         <Img src={v.cover} />
         <div className="absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/75 to-transparent" />
-        <span className="absolute top-1.5 left-1.5 max-w-[calc(100%-12px)] truncate whitespace-nowrap px-1.5 py-0.5 rounded-md text-[8.5px] font-bold brand-grad">
-          {rowBadge(v)}
-        </span>
+        {caps.serial && (
+          <span className="absolute top-1.5 left-1.5 max-w-[calc(100%-12px)] truncate whitespace-nowrap px-1.5 py-0.5 rounded-md text-[8.5px] font-bold brand-grad">
+            {rowBadge(v)}
+          </span>
+        )}
         {!!v.score && (
           <span className="absolute bottom-1.5 left-1.5 text-[9px] font-bold text-amber tsh">{v.score.toFixed(1)} 分</span>
         )}
