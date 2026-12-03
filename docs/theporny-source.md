@@ -407,12 +407,29 @@ Activity，隐藏 WebView 方案在手机上根本跑不起来。纯 Rust 通道
 「到底了」，正是用户要的「一直不断往后翻页」的反面。
 测试 `short_page_still_reports_next_page` 锁死了这条。
 
-**③ 封面是横向的，卡片框也必须是横向。** 实测：missav 的 `cover-t.jpg` 是
-330×222、`cover-n.jpg` 是 800×537；thePorny 的 `thumbnails[0]`（`tp.*` 主机上的
-WebP）是 700×389。黄果 AI 那种 1.32 的竖框会把横向剧照左右各裁掉约 26%，
-标题和人脸正好落在被裁掉的部分——这就是「缩略图显示不全」。
+**③ 卡片要照抄站点的排版：图归图、字归字。** 两个站点的原版都是
+「封面 + 封面下方一行标题」，**不在图上压字**：
 
-所以 `cards.tsx` 里按源分比例：黄果 AI 用 `1.32`，thePorny / missav123 用 `9/16`。
+| | 站点实测 |
+| --- | --- |
+| 网格 | `grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-5`（手机 2 列） |
+| 封面 | `object-fit: fill` + `height: auto`，**按原始比例**，不裁切 |
+| 标题 | 图下 `my-2 text-sm truncate`，`font-size: 14px`，单行 |
+
+封面尺寸实测：missav `cover-t.jpg` 330×222（1.486）、`cover-n.jpg` 800×537；
+thePorny `thumbnails[0]`（`tp.*` 上的 WebP）700×389（1.80）。
+
+两个坑叠在一起就是「视频显示得太小、字占了一半」：
+
+1. 标题/作者/点赞原来都 `absolute bottom-0` 叠在封面上，而横向封面只有
+   16:9 那么高，三行字一压就吃掉半张图；
+2. 封面被塞进固定 16:9 框再 `object-cover`，missav 两侧裁掉约 7%、
+   thePorny 两侧约 12%——「缩略图显示不全」。
+
+现在 `cards.tsx` 对 `CAPS.serial === false` 的源走独立分支：封面用
+`Img fit="natural"`（`w-full h-auto`，按图片自然比例、不裁切），标题放在
+封面下方 13px 单行截断，不画作者与点赞（这两个源这两项恒为 0）。
+黄果 AI 仍是原来的竖版海报 + 角标压字。
 
 **④ 单片源不画「连载 / 已完结」角标。** 两个源都是单片，`episode_count` 恒 1，
 角标只会显示「已完结」这种没意义的信息。`protocol.ts` 的 `CAPS.serial`

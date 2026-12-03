@@ -161,28 +161,45 @@ try {
    * 单片视频恒 1 集，画角标纯属噪音。这条角标之前一直挂在 thePorny 和
    * missav123 的每张卡上。 */
   await page.goto(`${origin}tests/missav-source.html`);
-  await page.waitForFunction(() => document.querySelectorAll(".grid > div .clamp-2").length > 0);
+  await page.waitForFunction(() => document.querySelectorAll(".grid > div").length > 0);
   const cardText = await page.locator("body").innerText();
   for (const word of ["已完结", "更新至", "完结 ·", "连载 ·"]) {
     assert(!cardText.includes(word), `单片源不应出现「${word}」角标`);
   }
-  /* 封面必须是横向比例（16:9），不能是黄果 AI 的竖版 1.32——
-     竖框会把横向剧照裁掉左右各约 26%，正是「缩略图显示不全」的成因。 */
-  const ratios = await page.evaluate(() => {
-    const out = [];
-    for (const el of document.querySelectorAll(".grid > div > button")) {
-      const style = getComputedStyle(el);
-      const w = el.clientWidth;
-      const h = el.clientHeight;
-      if (w > 0 && h > 0) out.push(+(h / w).toFixed(3));
-    }
-    return out;
+  /* 布局必须与站点原版一致：**图归图、字归字**。
+   *
+   * 之前标题/作者/点赞全都 absolute 叠在封面上，横向封面只有 16:9 那么高，
+   * 三行字一压就占了半张图——「文字占了预览窗一半」就是这么来的。
+   * 站点是 16:9 封面 + 下方一行标题。 */
+  const layout = await page.evaluate(() => {
+    const card = document.querySelector(".grid > div > button");
+    const box = card.querySelector(".relative");
+    const title = card.querySelector(".mt-1\\.5");
+    const br = box.getBoundingClientRect();
+    const tr = title ? title.getBoundingClientRect() : null;
+    return {
+      boxW: Math.round(br.width), boxH: Math.round(br.height),
+      titleTop: tr ? Math.round(tr.top) : null, boxBottom: Math.round(br.bottom),
+      titleH: tr ? Math.round(tr.height) : null,
+      titleFont: title ? parseFloat(getComputedStyle(title).fontSize) : null,
+      // 标题里不应再有 absolute 叠图
+      titlePosition: title ? getComputedStyle(title).position : null,
+    };
   });
-  assert(ratios.length > 0, "首页应有卡片");
-  for (const r of ratios) {
-    assert(Math.abs(r - 9 / 16) < 0.02, `卡片应为 16:9 横向，实际高宽比 ${r}`);
-  }
-  report.passed.push("卡片：单片源不画连载角标，封面用 16:9 横向（不再裁掉两侧）");
+  assert(layout.titleTop !== null, "卡片必须有图下标题");
+  assert(layout.titlePosition === "static",
+    `标题必须在图下（static），不能叠在图上，实际 ${layout.titlePosition}`);
+  assert(layout.titleTop >= layout.boxBottom - 1,
+    `标题应在封面下方，实际 titleTop=${layout.titleTop} < boxBottom=${layout.boxBottom}`);
+  assert(layout.titleH < layout.boxH * 0.5,
+    `文字不能占掉半张卡（标题 ${layout.titleH}px vs 封面 ${layout.boxH}px）`);
+  /* 封面保持图片原始比例、不裁切：missav 的 cover-t 是 330×222（1.486） */
+  const fit = await page.evaluate(() => {
+    const img = document.querySelector(".grid > div > button .relative img");
+    return img ? getComputedStyle(img).objectFit : null;
+  });
+  assert(fit !== "cover", `封面不能裁切（object-cover），实际 ${fit}`);
+  report.passed.push("卡片：单片源图归图字归字，标题在图下不占封面，封面不裁切");
 
   /* ── 8. 没有任何上游请求与页面异常 ── */
   assert.deepEqual(report.external, [], `不应有真实上游请求：${JSON.stringify(report.external)}`);

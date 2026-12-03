@@ -207,8 +207,13 @@ export function CloseBtn({ onClick }: { onClick: () => void }) {
  */
 const IMG_RETRY_DELAYS = [600, 2000];
 
-export function Img({ src, alt = "", className = "", eager = false, raw = false }: {
+/* `fit`：
+ *  - `"cover"`（默认）铺满父容器并裁切，父容器必须自己有确定高度（`paddingTop` 或 `h-*`）；
+ *  - `"natural"` 按图片**原始比例**排版，父容器由图片撑高、不需要预设高度。
+ *    missav / thePorny 的原版就是这么排的：封面不裁切，也不留黑边。 */
+export function Img({ src, alt = "", className = "", eager = false, raw = false, fit = "cover" }: {
   src: string; alt?: string; className?: string; eager?: boolean; raw?: boolean;
+  fit?: "cover" | "natural";
 }) {
   const [ok, setOk] = useState(false);
   const [err, setErr] = useState(false);
@@ -222,22 +227,41 @@ export function Img({ src, alt = "", className = "", eager = false, raw = false 
   /* src 变了（切源/换页）就重置状态，否则沿用上一张图的失败态 */
   useEffect(() => { setOk(false); setErr(false); setAttempt(0); }, [base]);
 
+  const onLoad = () => { setOk(true); setErr(false); };
+  const onError = () => {
+    if (attempt < IMG_RETRY_DELAYS.length) {
+      const delay = IMG_RETRY_DELAYS[attempt];
+      timer.current = window.setTimeout(() => setAttempt((n) => n + 1), delay);
+    } else {
+      setErr(true);
+    }
+  };
+  const fade = `transition-opacity duration-300 ${ok ? "opacity-100" : "opacity-0"}`;
+
+  if (fit === "natural") {
+    /* 自然比例：图片按自身宽高比撑满容器宽度，父级不设固定高度。
+       占位/失败态用 16:9 顶住，避免加载完成瞬间的布局跳动。 */
+    return (
+      <div className={`relative w-full ${className}`}>
+        {!base ? <div className="w-full" style={{ aspectRatio: "16 / 9" }} /> : (
+          <img src={url} alt={alt} loading={eager ? "eager" : "lazy"}
+            onLoad={onLoad} onError={onError}
+            className={`block w-full h-auto ${fade}`} draggable={false} />
+        )}
+        {!ok && !err && base ? <div className="absolute inset-0 shimmer" /> : null}
+        {err && <div className="absolute inset-0 bg-s3" style={{ aspectRatio: "16 / 9" }} />}
+      </div>
+    );
+  }
+
   return (
     <div className={`absolute inset-0 overflow-hidden ${className}`}>
       {!ok && !err && <div className="absolute inset-0 shimmer" />}
       {err && <div className="absolute inset-0 bg-s3" />}
       {!base ? null : (
         <img src={url} alt={alt} loading={eager ? "eager" : "lazy"}
-          onLoad={() => { setOk(true); setErr(false); }}
-          onError={() => {
-            if (attempt < IMG_RETRY_DELAYS.length) {
-              const delay = IMG_RETRY_DELAYS[attempt];
-              timer.current = window.setTimeout(() => setAttempt((n) => n + 1), delay);
-            } else {
-              setErr(true);
-            }
-          }}
-          className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${ok ? "opacity-100" : "opacity-0"}`} draggable={false} />
+          onLoad={onLoad} onError={onError}
+          className={`absolute inset-0 w-full h-full object-cover ${fade}`} draggable={false} />
       )}
     </div>
   );

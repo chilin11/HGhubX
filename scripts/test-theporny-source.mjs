@@ -91,13 +91,28 @@ try {
   for (const word of ["已完结", "更新至", "完结 ·", "连载 ·"]) {
     assert(!homeText.includes(word), `单片源不应出现「${word}」角标`);
   }
-  const ratios = await page.evaluate(() =>
-    [...document.querySelectorAll(".grid > div > button")]
-      .filter((el) => el.clientWidth > 0 && el.clientHeight > 0)
-      .map((el) => +(el.clientHeight / el.clientWidth).toFixed(3)));
-  assert(ratios.length > 0, "首页应有卡片");
-  for (const r of ratios) assert(Math.abs(r - 9 / 16) < 0.02, `卡片应为 16:9 横向，实际 ${r}`);
-  report.passed.push("首页：网格浏览、无 <video>、不自动播放、无连载角标、封面 16:9");
+  /* 布局与站点原版一致：封面在上、标题在图下，不把文字压在图上。
+     （之前标题/作者/点赞都 absolute 叠在 16:9 封面上，三行字占了半张图。） */
+  const layout = await page.evaluate(() => {
+    const card = document.querySelector(".grid > div > button");
+    const box = card.querySelector(".relative").getBoundingClientRect();
+    const title = card.lastElementChild.getBoundingClientRect();
+    const img = card.querySelector("img");
+    return {
+      boxW: Math.round(box.width), boxH: Math.round(box.height),
+      titleTop: Math.round(title.top), boxBottom: Math.round(box.bottom),
+      titleH: Math.round(title.height),
+      titlePosition: getComputedStyle(card.lastElementChild).position,
+      objectFit: img ? getComputedStyle(img).objectFit : null,
+    };
+  });
+  assert.equal(layout.titlePosition, "static", `标题应在图下（static），实际 ${layout.titlePosition}`);
+  assert(layout.titleTop >= layout.boxBottom - 1,
+    `标题应在封面下方，实际 titleTop=${layout.titleTop} < boxBottom=${layout.boxBottom}`);
+  assert(layout.titleH < layout.boxH * 0.5,
+    `文字不能占掉半张卡（标题 ${layout.titleH}px vs 封面 ${layout.boxH}px）`);
+  assert(layout.objectFit !== "cover", `封面不能裁切，实际 ${layout.objectFit}`);
+  report.passed.push("首页：网格浏览、无 <video>、无连载角标、图归图字归字、封面不裁切");
 
   /* ── 4b. 分类页：不能出现「首页分区标题」伪装成的排序 ──
    *

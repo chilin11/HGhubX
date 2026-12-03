@@ -5,37 +5,71 @@ import type { VideoCard } from "../types";
 import { IHeartF, IPlayF } from "../icons";
 import { Img } from "./ui";
 
-/* 封面宽高比按源区分。
+/* 封面比例按源区分。
  *
- * 黄果 AI 是竖版短剧海报（约 3:4），所以卡片用 1.32 的竖框。
- * thePorny 与 missav123 都是**单片视频**，封面是横向剧照：
- *   missav  `cover-t.jpg` 实测 330×222、`cover-n.jpg` 800×537 —— 16:9 上下留黑边；
- *   thePorny 的 `thumbnails[0]` 同样是横向截图。
- * 把 16:9 塞进 1.32 的竖框，`object-cover` 会裁掉左右各约 26%，标题、人脸全在
- * 被裁掉的区域里——这就是「缩略图显示不全」。所以竖框只留给黄果 AI。 */
-const CARD_RATIO: Record<string, number> = { hg: 1.32, theporny: 9 / 16, missav: 9 / 16 };
+ * 黄果 AI 是竖版短剧海报（约 3:4），卡片用 1.32 的竖框。
+ * thePorny 与 missav123 是**单片视频**，封面是横向剧照，而且两个站点的原版
+ * **不裁切**——直接按图片原始比例排：
+ *   missav  `cover-t.jpg` 实测 330×222（1.486），站点的 `img` 是
+ *           `object-fit: fill` + `height: auto`，所以图上没有黑边也没有裁切；
+ *   thePorny 的 `thumbnails[0]` 是 700×389（1.80）的 WebP，同为横向。
+ *
+ * 这里用 `auto` 表示「按图片自然比例」，`Img` 会走 `object-contain` 且不固定高度。
+ * 固定成 9/16 会裁掉 missav 两侧约 7%、thePorny 两侧约 12%。 */
+const CARD_RATIO: Record<string, number | "auto"> = { hg: 1.32, theporny: "auto", missav: "auto" };
 
-/** 当前源用哪种封面比例。 */
+/** 当前源用哪种封面比例；`"auto"` 表示按图片自然比例。 */
 export function cardRatio(protocol: string) {
   return CARD_RATIO[protocol] ?? CARD_RATIO.hg;
 }
 
+/** 只给「固定比例」用的数值版：竖版源与 RowCard 走这里。 */
+export function fixedRatio(protocol: string): number {
+  const r = cardRatio(protocol);
+  return typeof r === "number" ? r : 9 / 16;
+}
+
 /* ——— 瀑布流卡片 ——— */
+/* 单片源（thePorny / missav123）用**站点自己的排版**：封面 + 封面下方的标题，
+   不在图上压字。
+ *
+ * 之前标题、作者、点赞全都 `absolute inset-x-0 bottom-0` 叠在封面上，而横向
+ * 封面只有 16:9 那么高，三行字一压就占了半张图——这就是「文字占了一半」。
+ * 两个站点的原版都是图归图、字归字：
+ *   missav  卡片 = 16:9 封面（aspect-w-16 aspect-h-9）+ 下方 `my-2 text-sm truncate` 标题；
+ *   thePorny 同为「缩略图 + 下方一行标题」。
+ * 黄果 AI 是竖版海报 + 角标，仍保留原来的压字样式（那是短剧列表的设计）。 */
 export function WaterfallCard({ v, onOpen }: { v: VideoCard; onOpen: () => void }) {
   const caps = useCaps();
-  const ratio = cardRatio(useProtocolValue().protocol);
+  if (!caps.serial) {
+    /* 单片源：与站点一致的「图 + 图下标题」。
+     *
+     * 图**不裁切**（`Img fit="natural"`），比例随图片走；标题 14px / 单行截断
+     * （站点实测 `font-size: 14px`、`truncate`）。不画作者与点赞——这两个源这两项
+     * 恒为 0，画出来只是噪音，也会把卡片撑高、显得视频更小。 */
+    return (
+      <button onClick={onOpen} className="w-full text-left pressable block">
+        <div className="relative w-full rounded-(--r-sm) overflow-hidden bg-s1 elev-1">
+          <Img src={v.cover} fit="natural" />
+          {!!v.duration && (
+            <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded-md text-[11px] font-semibold text-white/95 bg-black/70 tabular-nums">
+              {v.duration}
+            </span>
+          )}
+        </div>
+        <div className="mt-1.5 px-0.5 text-[13px] leading-tight text-on clamp-1">{v.title}</div>
+      </button>
+    );
+  }
   return (
     <button onClick={onOpen}
       className="relative w-full overflow-hidden text-left bg-s1 elev-1 pressable block rounded-(--r-sm)"
-      style={{ paddingTop: `${ratio * 100}%` }}>
+      style={{ paddingTop: `${fixedRatio(useProtocolValue().protocol) * 100}%` }}>
       <Img src={v.cover} />
       <div className="absolute inset-x-0 bottom-0 h-3/5 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
-      {/* 单片源恒 1 集，「已完结 / 更新至 1 集」都是噪音，直接不画 */}
-      {caps.serial && (
-        <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md text-[9px] font-bold brand-grad elev-1">
-          {v.is_finished ? "已完结" : `更新至${v.episode_count}集`}
-        </span>
-      )}
+      <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md text-[9px] font-bold brand-grad elev-1">
+        {v.is_finished ? "已完结" : `更新至${v.episode_count}集`}
+      </span>
       <span className="absolute top-1.5 right-1.5 flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-black/45 backdrop-blur-sm text-[9px] font-semibold text-white/90">
         <IPlayF size={9} />{fmt(v.hot)}
       </span>
@@ -51,13 +85,20 @@ export function WaterfallCard({ v, onOpen }: { v: VideoCard; onOpen: () => void 
 }
 
 /* ——— 近无缝瀑布流 ——— */
-/* 卡片固定 1.32 比例，改用 CSS Grid 代替 CSS multi-column：
+/* 改用 CSS Grid 代替 CSS multi-column：
    WebKitGTK 2.52.6 在 columns + column-fill:balance 下会裁剪/丢弃第 2、3 列顶部的首卡，
-   Grid 布局绕开该渲染 bug；translateZ(0) 兜底强制合成层，避免再次被裁剪。 */
+   Grid 布局绕开该渲染 bug；translateZ(0) 兜底强制合成层，避免再次被裁剪。
+   列数按源分：黄果 AI 竖版海报 2 列就够；单片源封面是横向的，2 列会让每张图
+   小得看不清，站点自己也是 `grid-cols-2 md:grid-cols-3 xl:grid-cols-4`。 */
 export function Masonry({ videos, onOpen, wide = false, gap = "gap-1" }: {
   videos: VideoCard[]; onOpen: (v: VideoCard) => void; wide?: boolean; gap?: string;
 }) {
-  const cols = wide ? "grid-cols-3 xl:grid-cols-4" : "grid-cols-2";
+  const caps = useCaps();
+  /* 手机一律 2 列（与两个站点的原版一致：`grid-cols-2 md:grid-cols-3 xl:grid-cols-4`）。
+     桌面加宽时才多给几列——横向封面比竖版海报矮，同样宽度能塞下更多。 */
+  const cols = !caps.serial
+    ? (wide ? "grid-cols-4 xl:grid-cols-5" : "grid-cols-2")
+    : (wide ? "grid-cols-3 xl:grid-cols-4" : "grid-cols-2");
   return (
     <div className={`grid ${cols} ${gap} items-start`}>
       {videos.map((v) => (
@@ -80,7 +121,7 @@ export const rowBadge = (v: Pick<VideoCard, "is_finished" | "total_episodes" | "
 /* ——— 分类横向卡片 ——— */
 export function RowCard({ v, onOpen }: { v: VideoCard; onOpen: () => void }) {
   const caps = useCaps();
-  const ratio = cardRatio(useProtocolValue().protocol);
+  const ratio = fixedRatio(useProtocolValue().protocol);
   return (
     <button onClick={onOpen} className="w-[104px] shrink-0 text-left snap-start pressable group">
       <div className="relative w-full rounded-(--r-sm) overflow-hidden bg-s1 elev-1" style={{ paddingTop: `${ratio * 100}%` }}>
